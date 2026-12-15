@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""npu-proxy — NPU 의 libbless (내부 시험). PE 의 유일 runner 를 소유하고
+"""npu-proxy — NPU 의 libbless. PE 의 유일 runner 를 소유하고
 테넌트 요청을 IPC(UDS)로 받아 대행 실행, run() 호출 비율을 게이트로 배분한다.
 
 구조 대응 (GPU ↔ NPU):
@@ -13,13 +13,13 @@
   요청     : 4B big-endian 길이 + 입력 텐서 bytes (모델 입력 shape 고정)
   응답     : 4B big-endian 길이 + 출력 텐서 bytes (테넌트별 FIFO 순서 보존)
 
-제어 평면 (테넌트별 UDS DGRAM, libbless 계열 — feeder 계약 내부 시험):
+제어 평면 (테넌트별 UDS DGRAM, libbless 계열 — feeder 계약):
   time_mode <0|1> / time_credit <us|-1> / time_add <us>
   time_stats → <log-dir>/<tenant>.log 에 "... total=<us> kernels=<n>" 발화
 관리 소켓 (<admin-sock>, DGRAM):
   register <t> / unregister <t> / npu_stats (→ <log-dir>/proxy.log 에 JSON)
 
-스케줄링 = gate_core.GateCore (내부 시험 확정본: deficit 선택·strict·실측 차감).
+스케줄링 = gate_core.GateCore (확원본: deficit 선택·strict·실측 차감).
 """
 import argparse
 import json
@@ -33,7 +33,7 @@ import numpy as np
 
 from gate_core import GateCore
 
-IN_SHAPE = (1, 3, 224, 224)     # ResNet50 INT8 (내부 시험 경로)
+IN_SHAPE = (1, 3, 224, 224)     # ResNet50 INT8 (경로)
 IN_BYTES = int(np.prod(IN_SHAPE))
 
 
@@ -57,7 +57,7 @@ class Proxy:
         self.proxy_log = open(os.path.join(args.log_dir, "proxy.log"), "a",
                               buffering=1)
         # runner (PE 유일 소유). --enf 가 있으면 ENF 파일 직접 로드 —
-        # 컨테이너에서 furiosa-models(무거운 의존) 없이 runtime 만으로 구동 (내부 시험).
+        # 컨테이너에서 furiosa-models(무거운 의존) 없이 runtime 만으로 구동.
         from furiosa.runtime.sync import create_runner
         t0 = time.time()
         if args.enf:
@@ -71,7 +71,7 @@ class Proxy:
                     "enf": args.enf or "furiosa-models(resnet50 1pe)",
                     "create_s": round(time.time() - t0, 2)})
         self.core = GateCore(self._run_req)
-        # sanity gate (내부 시험 계열)
+        # sanity gate
         x = np.random.randint(0, 256, IN_SHAPE, dtype=np.uint8)
         warm = []
         for _ in range(5):

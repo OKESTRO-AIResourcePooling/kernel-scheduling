@@ -31,10 +31,10 @@ static void start_control_server(const std::string& path);
 
 namespace bless { static std::atomic<int> gate{0}; }
 
-// ── ctx 생성 진입점 분기 (내부 시험 O-4) ────────────────────────────────────────
+// ── ctx 생성 진입점 분기 ────────────────────────────────────────
 // CUDA 13 헤더는 cuCtxCreate_v3 선언을 legacy 블록으로 숨겨 빌드가 깨진다.
-// 드라이버(libcuda)는 v3·v4 심볼을 모두 export 하므로(232 nm 실측) 컴파일 타임
-// 선언 대신 ★런타임 dlsym 으로 v4 우선/v3 폴백 — 12.9·13.1 양쪽 헤더에서 빌드,
+// 드라이버(libcuda)는 v3·v4 심볼을 모두 export 하므로(gpu-node-01 nm 실측) 컴파일 타임
+// 선언 대신 런타임 dlsym 으로 v4 우선/v3 폴백 — 12.9·13.1 양쪽 헤더에서 빌드,
 // 실행은 드라이버가 주는 진입점 사용. affinity 는 v4 의 CUctxCreateParams.
 // execAffinityParams 로 계승됨(13.1 cuda.h:2561 공식 확인 — 공간 노브 유지).
 typedef CUresult (*bless_ctx_v3_t)(CUcontext*, CUexecAffinityParam*, int,
@@ -123,32 +123,32 @@ namespace bless {
   static std::string sock_path;
   static int g_ctrl_fd = -1;
   static std::atomic<bool> ctrl_ready{false};
-  // [내부 시험] time_stats 를 파일로도 발화 — feeder /occupancy 배선용
+  // time_stats 를 파일로도 발화 — feeder /occupancy 배선용
   // (stderr 는 컨테이너 로그로만 가 feeder 가 못 읽음). BLESS_STATS_LOG 지정 시 open.
   static FILE* stats_log = nullptr;
 
   static int total_sms = 0;
   static std::atomic<int> limited_sms{0};
-  // [내부 시험 O-3] 공간 제한 실효 상태 — 무음 no-op 금지
+  // 공간 제한 실효 상태 — 무음 no-op 금지
   static std::atomic<int> limited_applied{0};      // 1=exec affinity 실제 적용
   static std::atomic<int> requested_pct{50};       // BLESS_LIMIT_PCT 요청값
-  // [내부 시험] 공간 제한 위임 방식 (BLESS_SPACE_MODE=ctx|mps_env)
+  // 공간 제한 위임 방식 (BLESS_SPACE_MODE=ctx|mps_env)
   //   SPACE_CTX     : exec-affinity 제한 컨텍스트 (현행 기본 — 하위호환)
   //   SPACE_MPS_ENV : MPS 가 CUDA_MPS_ACTIVE_THREAD_PERCENTAGE 를 직접 해석.
   //                   libbless 는 제한 ctx 를 만들지 않고 ctx 전환도 하지 않는다
   //                   → O-6b(별도 스레드 launch)·O-7(훈련 hang) 이 원천 해소.
   //                   그 env 값은 libbless 가 소비하지 않는다(관측용 echo 만).
-  //   SPACE_QMD     : [내부 시험] QMD TPC_DISABLE_MASK 직접 조작(미문서 인터페이스).
+  //   SPACE_QMD     : QMD TPC_DISABLE_MASK 직접 조작(미문서 인터페이스).
   //                   런타임 재설정 가능 — mps_env 가 못 하는 것이 이것이다.
   enum { SPACE_CTX = 0, SPACE_MPS_ENV = 1, SPACE_QMD = 2 };
   static std::atomic<int> space_mode{SPACE_CTX};
 
-  // ======== [내부 시험 Q-1] QMD 마스킹 ========
-  // 내부 시험 실측 확정: RTX PRO 6000 Blackwell / driver 590.48.01 / QMD V05_00
+  // ======== QMD 마스킹 ========
+  // 시험 실측 확정: RTX PRO 6000 Blackwell / driver 590.48.01 / QMD V05_00
   //   TPC 94개(SM 188, TPC당 SM 2), TPC_DISABLE_MASK(i) = byte 280+4i (32 TPC씩),
   //   TPC_DISABLE_MASK_VALID = byte 19 bit7, QMD_MAJOR_VERSION = byte 58 상위 니블.
-  //   ★비트 1 = 그 TPC **금지**(DISABLE 마스크라 극성이 반대).
-  // ★미문서 인터페이스다. 드라이버 버전이 다르면 무엇이 일어날지 모른다 →
+  //   비트 1 = 그 TPC **금지**(DISABLE 마스크라 극성이 반대).
+  // 미문서 인터페이스다. 드라이버 버전이 다르면 무엇이 일어날지 모른다 →
   //   검증된 버전이 아니면 QMD 모드 진입을 거부한다(아래 qmd_driver_ok).
   static const int QMD_TPC_TOTAL = 94;
   static std::atomic<bool>      qmd_active{false};
@@ -182,8 +182,8 @@ namespace bless {
 
   // 시간 크레딧 (마이크로초 단위)
   static std::atomic<int64_t> time_credit_us{-1};      // -1 = 무제한
-  // [내부 시험 보강 ①] 무제한 여부를 credit 부호와 분리. 원본은 "credit<0 = 무제한"
-  // 이라 차감으로 적자가 되는 순간 게이트·차감이 모두 우회됨(내부 시험 실측:
+  // 무제한 여부를 credit 부호와 분리. 원본은 "credit<0 = 무제한"
+  // 이라 차감으로 적자가 되는 순간 게이트·차감이 모두 우회됨(시험 실측:
   // 가중 2:1/1:2/3:1 전부 무효과). 적자는 "빚"으로 게이트를 계속 막아야 하고,
   // 무제한은 이 플래그로만 표현한다.
   static std::atomic<bool>    time_unlimited{true};
@@ -193,14 +193,14 @@ namespace bless {
   static std::atomic<int64_t> avg_kernel_time_us{10};  // 평균 커널 시간 추정
   static std::atomic<int64_t> total_time_us{0};        // 누적 사용 시간
 
-  // ── [내부 시험] 급함(URGENT) 등급의 크레딧 대출 ──────────────────────────
+  // ── 급함(URGENT) 등급의 크레딧 대출 ──────────────────────────
   //   왜: 선점 명령은 **남의** 커널만 대기시킨다. 정작 급한 작업 자신은
   //   time_credit_gate 가 막아 "남은 비켜섰는데 본인이 못 지나가는" 비대칭이
-  //   있었다(내부 시험 공백 지점, 내부 시험 0부).
+  //   있었다(공백 지점).
   //   방식: 무제한 통과가 아니라 **빌려쓰고 갚는다.** 크레딧을 -한도까지
   //   허용하고, 차감은 기존 적자 이월 경로(time_batch_end_and_charge)가 그대로
   //   하므로 다음 충전분에서 자동 회수된다 → **총량 보존**.
-  //   한도 기본값 10000us = feeder 충전 주기 TICK_S 0.010s(내부 시험 검증값)의 1주기분.
+  //   한도 기본값 10000us = feeder 충전 주기 TICK_S 0.010s(검증값)의 1주기분.
   //   임의 상수가 아니다 — 커널 1회 실행 2~6ms(실측)를 덮으면서 다음 충전까지의
   //   최대 공백을 넘지 않는 값이다. feeder 가 arm 시 `urgent_limit` 로 같은 값을
   //   내려보내 둘이 어긋나지 않게 한다.
@@ -238,15 +238,15 @@ namespace bless {
   static std::atomic<int64_t> ctx_switch_avg_us{0};       // 평균 컨텍스트 스위치 시간(us)
   static std::atomic<int64_t> ctx_switch_max_us{0};
 
-  // ======== [내부 시험 D-2] 게이트 전환 계측 ========
-  // ★전환의 정의: **크레딧 소진으로 커널 제출이 막히고, 크레딧이 도착해 재개하기까지**
+  // ======== 게이트 전환 계측 ========
+  // 전환의 정의: **크레딧 소진으로 커널 제출이 막히고, 크레딧이 도착해 재개하기까지**
   //   를 게이트 전환 1회로 센다. 위 ctx_switch(cuCtxPushCurrent/Pop 비용)와 다른 사건이다.
   //     · ctx_switch : CUDA 컨텍스트 교체 비용 — 라우팅마다 발생, 슬라이스 길이와 무관
   //     · gate_block : 시분할로 실제로 **기다린** 사건 — 슬라이스가 짧을수록 잦아진다
   //   슬라이스 길이에 반응하는 것은 후자이므로 D-2 의 대상은 gate_block 이다.
   //   (작업 전환=다른 테넌트로 넘어가는 사건은 libbless 가 프로세스-로컬이라 관측 불가)
   //
-  // ★계측 부담: 진입/탈출 now_us() 2회 + relaxed atomic 3회. 대기 루프가 이미
+  // 계측 부담: 진입/탈출 now_us() 2회 + relaxed atomic 3회. 대기 루프가 이미
   //   sched_yield/nanosleep(20us)을 돌므로 그보다 훨씬 싸다. 그래도 opt-in 으로 두어
   //   기본 꺼짐에서는 분기 1회만 남긴다(BLESS_GATE_METRICS=1 로 켠다).
   static std::atomic<bool>    gate_metrics_on{false};
@@ -254,28 +254,28 @@ namespace bless {
   static std::atomic<int64_t> gate_block_total_us{0};
   static std::atomic<int64_t> gate_block_max_us{0};       // 최대 컨텍스트 스위치 시간(us)
 
-  // ── [내부 시험 3-B] 게이트 차단/해제 이벤트 로그 (opt-in, 기본 꺼짐) ────────
+  // ── 게이트 차단/해제 이벤트 로그 (opt-in, 기본 꺼짐) ────────
   //   BLESS_GATE_EVLOG=<경로> 일 때만. 줄 형식: B|pid|us / R|pid|us|대기us|사유.
   //   같은 파드의 보조 프로세스(bash 등)도 libbless 를 적재하므로 append 로 열고
   //   pid 를 줄에 병기한다(KTRACE %p 절단 함정의 회피 — plugin.go 주석 참조).
   //   시계 = now_us(steady_clock) — 두 테넌트가 같은 호스트 시계라 교차 비교 가능.
   static FILE* gate_ev{nullptr};
 
-  // ── [내부 시험] 시간축 work-conserving 시제 (opt-in, 기본 꺼짐) ─────────────
-  //   NPU gate_core 의 WC(편승=charged_extra 분리, 내부 시험)를 GPU 게이트로 이식한
+  // ── 시간축 work-conserving 시제 (opt-in, 기본 꺼짐) ─────────────
+  //   NPU gate_core 의 WC(편승=charged_extra 분리)를 GPU 게이트로 이식한
   //   최소형. GPU 게이트는 남의 커널 실행을 모르므로 feeder 가 틱마다 관측한
   //   peer 유휴 신호(소켓 "peer_idle 0|1")를 근사로 쓴다 — 신선도 2틱(20ms) 안에서만
   //   믿는다(1틱 push 주기 + 전달 여유 1틱. 새 상수가 아니라 틱 배수).
   //   편승 실행분은 total(계약 회계)에 넣지 않고 크레딧도 차감하지 않는다 —
-  //   이행 판정 밖(wc_extra_us). ★기본 꺼짐: BLESS_TIME_WC=1 일 때만.
+  //   이행 판정 밖(wc_extra_us). 기본 꺼짐: BLESS_TIME_WC=1 일 때만.
   static std::atomic<bool>    wc_on{false};
   static std::atomic<bool>    peer_idle{false};
   static std::atomic<int64_t> peer_idle_at_us{0};
   static std::atomic<int64_t> wc_pass_count{0};
   static std::atomic<int64_t> wc_extra_us{0};
-  // [내부 시험 2부] 편승 비중 상한(%) — 재배치 방지. extra ≤ cap% × total(계약 소비).
+  // 편승 비중 상한(%) — 재배치 방지. extra ≤ cap% × total(계약 소비).
   //   유도: 대칭 만재에서 beat 회수에 실제 쓰인 편승 비중 = extra 5.68s / total 25.0s
-  //   ≈ 23% (내부 시험 G + 내부 시험 대칭 total 실측). 그 이상의 편승은 대칭 이득에
+  //   ≈ 23% (G + 대칭 total 실측). 그 이상의 편승은 대칭 이득에
   //   불필요한 몫 = 비대칭 재배치로 흐르는 몫. 0 = 무제한(원형 시제와 동일).
   static std::atomic<int64_t> wc_cap_pct{0};
   static std::atomic<int64_t> wc_cap_denied{0};
@@ -377,7 +377,7 @@ static inline int64_t now_us() {
   return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-// [내부 시험 · 내부 시험] 선택 기능(env 로 켬, 기본 꺼짐) — 실제 GPU 시간 청구 · 실제 GPU 상태 기준 WC · 용량 시간 청구 · 적립 상한.
+// 선택 기능(env 로 켬, 기본 꺼짐) — 실제 GPU 시간 청구 · 실제 GPU 상태 기준 WC · 용량 시간 청구 · 적립 상한.
 //   env 가 없으면 기존 동작 그대로다(gpu_time.hpp 머리말).
 #include "gpu_time.hpp"
 
@@ -397,7 +397,7 @@ static inline void time_batch_start() {
 }
 
 // 동기화 시점에 실제 시간 측정 및 크레딧 차감
-// [내부 시험] 이 스레드의 현재 배치가 WC 편승인가 — 게이트 통과 시 세우고
+// 이 스레드의 현재 배치가 WC 편승인가 — 게이트 통과 시 세우고
 //   청구 시점에 분리 회계 후 내린다(배치와 같은 thread_local 수명).
 static thread_local bool tl_wc_riding = false;
 
@@ -407,7 +407,7 @@ static inline void time_batch_end_and_charge() {
   int64_t elapsed_us = now_us() - tl_batch_start_us;
   int kernel_count = tl_batch_kernel_count;
 
-  // [내부 시험] BLESS_CHARGE=gpu: 벽시계 창은 비교용 값으로만 남기고 차감 · total 은 하지 않는다(청구는 gt::drain_locked)
+  // BLESS_CHARGE=gpu: 벽시계 창은 비교용 값으로만 남기고 차감 · total 은 하지 않는다(청구는 gt::drain_locked)
   if (gt::charge_gpu) {
     gt::wall_cmp_us.fetch_add(elapsed_us, std::memory_order_relaxed);
     tl_wc_riding = false;
@@ -416,8 +416,8 @@ static inline void time_batch_end_and_charge() {
     return;
   }
 
-  // [내부 시험] 편승 배치 — 계약 회계(total)에 넣지 않고 크레딧도 차감하지 않는다.
-  //   NPU 의 charged/charged_extra 분리 규칙(내부 시험) 그대로: 편승분은 이행 판정 밖.
+  // 편승 배치 — 계약 회계(total)에 넣지 않고 크레딧도 차감하지 않는다.
+  //   NPU 의 charged/charged_extra 분리 규칙 그대로: 편승분은 이행 판정 밖.
   if (tl_wc_riding) {
     bless::wc_extra_us.fetch_add(elapsed_us, std::memory_order_relaxed);
     tl_wc_riding = false;
@@ -439,7 +439,7 @@ static inline void time_batch_end_and_charge() {
     bless::avg_kernel_time_us.store(new_avg, std::memory_order_relaxed);
   }
 
-  // [내부 시험 보강 ②] 사용 시간은 무제한이 아닌 한 항상 차감 — 적자(빚)도 이월.
+  // 사용 시간은 무제한이 아닌 한 항상 차감 — 적자(빚)도 이월.
   // 원본의 "credit>=0 일 때만 차감"은 적자 진입 후 차감이 멈춰 예산이 무의미해짐.
   if (!bless::time_unlimited.load(std::memory_order_relaxed)) {
     bless::time_credit_us.fetch_sub(elapsed_us, std::memory_order_acq_rel);
@@ -450,10 +450,10 @@ static inline void time_batch_end_and_charge() {
   tl_batch_start_us = 0;
 }
 
-// ======== [내부 시험 Q-1] QMD 마스킹 구현 ========
+// ======== QMD 마스킹 구현 ========
 // libsmctrl(Bakita & Anderson, RTAS'23) 의 QMD 훅을 libbless 안으로 가져온 것.
-//   내부 시험 에서 이 하드웨어·드라이버에 맞게 고친 판(V05_00 분기, 128비트 마스크)을 따른다.
-// ★기존 space_mode(ctx / mps_env) 경로는 건드리지 않는다. 분기만 추가한다.
+//   시험에서 이 하드웨어·드라이버에 맞게 고친 판(V05_00 분기, 128비트 마스크)을 따른다.
+// 기존 space_mode(ctx / mps_env) 경로는 건드리지 않는다. 분기만 추가한다.
 static const CUuuid kQmdCallbackFuncsId = {{0x2c, (char)0x8e, 0x0a, (char)0xd8, 0x07, 0x10,
     (char)0xab, 0x4e, (char)0x90, (char)0xdd, 0x54, 0x71, (char)0x9f, (char)0xe5,
     (char)0xf7, 0x4b}};
@@ -471,7 +471,7 @@ static void kraken_qmd_callback(void*, int, int, const void* in_params) {
   if (*(const uint32_t*)in_params < 5 * sizeof(void*)) return;
   void* tmd = *((void**)in_params + 4);
   if (!tmd) return;
-  // QMD_MAJOR_VERSION: V05 계열은 byte 58 상위 니블(내부 시험 진단으로 확정).
+  // QMD_MAJOR_VERSION: V05 계열은 byte 58 상위 니블(진단으로 확정).
   const uint8_t v5 = *(uint8_t*)((char*)tmd + 58) >> 4;
   if (v5 < 0x5) return;                      // 이 하드웨어가 아니면 손대지 않는다
   uint32_t* w = (uint32_t*)((char*)tmd + 280);   // TPC_DISABLE_MASK(i)
@@ -503,11 +503,11 @@ static bool kraken_qmd_setup() {
 }
 
 // 허용 TPC 개수 → 마스크. **비트 1 = 금지**이므로 앞의 n개만 0으로 둔다.
-// ★배치: 기본은 연속(앞에서부터). BLESS_QMD_SPREAD=1 이면 분산(2칸 간격) —
+// 배치: 기본은 연속(앞에서부터). BLESS_QMD_SPREAD=1 이면 분산(2칸 간격) —
 //   캐시·메모리 국소성 차이를 Q-4 에서 재기 위한 스위치다. 어느 쪽이 나은지는 측정으로 정한다.
 static void kraken_qmd_set_allowed(int n_allowed) {
   const int total = bless::QMD_TPC_TOTAL;
-  // ★안전장치: 0개 TPC 는 작업을 영원히 멈춘다. 최소 1개를 보장한다.
+  // 안전장치: 0개 TPC 는 작업을 영원히 멈춘다. 최소 1개를 보장한다.
   if (n_allowed < 1) {
     fprintf(stderr, "[libbless][경고] QMD: 허용 TPC %d → 1 로 올림(0개는 영구 정지)\n",
             n_allowed);
@@ -535,7 +535,7 @@ static void kraken_qmd_set_allowed(int n_allowed) {
 }
 
 // 요청 pct → 허용 TPC 개수.
-// ★변환 규칙: **올림(ceil)**. 몫이 부족한 쪽으로 깎이면 계약 위반이기 때문이다.
+// 변환 규칙: **올림(ceil)**. 몫이 부족한 쪽으로 깎이면 계약 위반이기 때문이다.
 //   대신 합이 물리 용량을 넘을 수 있는데, QMD 마스크는 프로세스별로 독립 적용되고
 //   초과분은 하드웨어가 시분할로 흡수한다(마스크는 '이 TPC 를 쓰지 마라'일 뿐
 //   '독점하라'가 아니다). 즉 합>100% 는 오버커밋과 같은 의미이며 우리 배정 정책과 일치한다.
@@ -544,7 +544,7 @@ static int kraken_qmd_pct_to_tpc(int pct) {
   return (bless::QMD_TPC_TOTAL * pct + 99) / 100;      // ceil
 }
 
-// [내부 시험 D-2] 게이트 전환 1회 기록. 매 전환 로그는 내지 않는다(누적만) —
+// 게이트 전환 1회 기록. 매 전환 로그는 내지 않는다(누적만) —
 //   전환 비용이 μs 단위라 로그 출력이 측정 대상보다 비싸진다.
 static inline void bless_gate_block_record(int64_t t0) {
   const int64_t d = now_us() - t0;
@@ -557,13 +557,13 @@ static inline void bless_gate_block_record(int64_t t0) {
 }
 
 static inline void time_credit_gate() {
-  tl_gt_ride = false;   // [내부 시험] 이번 발사가 WC 통과인가
+  tl_gt_ride = false;   // 이번 발사가 WC 통과인가
   if (__builtin_expect(bless::boost_mode.load(std::memory_order_relaxed), 0)) return;
   if (__builtin_expect(bless::time_unlimited.load(std::memory_order_relaxed), 1)) return;
   int64_t credit = bless::time_credit_us.load(std::memory_order_relaxed);
   if (credit > 0) return;
-  // ── [내부 시험 2부] 급함 등급은 한도까지 빌려서 지나간다 ────────────────
-  //   ★등급 조회는 이 자리에서만 한다 — credit>0 인 빠른 경로(대다수 커널)는
+  // ── 급함 등급은 한도까지 빌려서 지나간다 ────────────────
+  //   등급 조회는 이 자리에서만 한다 — credit>0 인 빠른 경로(대다수 커널)는
   //     위에서 이미 반환했으므로 커널당 비용이 늘지 않는다(4부 L 실측).
   //   미선언(=NORMAL 기본값)은 기존 동작 그대로 — 실패로 막지 않는다.
   if (bless::current_priority.load(std::memory_order_relaxed) == bless::URGENT) {
@@ -577,24 +577,24 @@ static inline void time_credit_gate() {
     // 한도 소진 — 무한 대출 경로를 만들지 않는다. 갚을 때까지 보통과 같이 막힌다.
     bless::urgent_denied.fetch_add(1, std::memory_order_relaxed);
   }
-  // [내부 시험 보강 ③] 대기 전에 열린 배치를 먼저 청구하고 창을 닫는다 —
+  // 대기 전에 열린 배치를 먼저 청구하고 창을 닫는다 —
   // 원본은 배치 창이 열린 채 게이트에서 대기해 "대기 시간까지 사용으로 청구"
-  // (내부 시험 실측: 청구량 ≈ 벽시계 전체). 대기 시간은 사용이 아니다.
+  // (실측: 청구량 ≈ 벽시계 전체). 대기 시간은 사용이 아니다.
   time_batch_end_and_charge();
-  // [내부 시험 D-2] 게이트 전환 진입 — 여기부터 재개까지가 1회 전환.
+  // 게이트 전환 진입 — 여기부터 재개까지가 1회 전환.
   const bool gm = bless::gate_metrics_on.load(std::memory_order_relaxed);
   const int64_t gate_t0 = gm ? now_us() : 0;
-  const int64_t gt_t0 = gt::stats_on ? now_us() : 0;   // [내부 시험] 게이트 대기 시간
+  const int64_t gt_t0 = gt::stats_on ? now_us() : 0;   // 게이트 대기 시간
   struct GtWait { int64_t t0; ~GtWait() { if (t0) { gt::gate_wait_us.fetch_add(now_us() - t0, std::memory_order_relaxed);
                                                     gt::gate_blocks.fetch_add(1, std::memory_order_relaxed); } } } gt_w{gt_t0};
-  // [내부 시험 3-B] 차단 시작 이벤트 (opt-in — 미설정이면 분기 1회뿐)
+  // 차단 시작 이벤트 (opt-in — 미설정이면 분기 1회뿐)
   const int64_t ev_t0 = bless::gate_ev ? now_us() : 0;
   if (bless::gate_ev) {
     fprintf(bless::gate_ev, "B|%d|%lld\n", getpid(), (long long)ev_t0);
     fflush(bless::gate_ev);
   }
   int waited = 0;
-  // [내부 시험] 급함은 **한도 안으로 갚아지는 즉시** 재개한다(보통은 종전대로 0 초과).
+  // 급함은 **한도 안으로 갚아지는 즉시** 재개한다(보통은 종전대로 0 초과).
   //   충전이 한도 경계를 밀어 올린 만큼만 나가므로 무한 대출이 되지 않는다 —
   //   진행 속도는 결국 자기 몫의 충전 속도에 묶인다(4부 F 실측).
   const int64_t wake_at =
@@ -602,13 +602,13 @@ static inline void time_credit_gate() {
           ? -bless::urgent_limit_us.load(std::memory_order_relaxed)
           : 0;
   while (credit <= wake_at) {
-    // [내부 시험] WC 통과 — peer 가 유휴(신선한 신호)면 막지 않고 편승으로 지나간다.
+    // WC 통과 — peer 가 유휴(신선한 신호)면 막지 않고 편승으로 지나간다.
     //   peer 가 재개하면 feeder 가 다음 틱에 0 을 보내 편승이 끊긴다(연속 남용 없음).
     if (bless::wc_on.load(std::memory_order_relaxed) &&
-        (gt::sig_event ? gt::peers_all_idle()     // [내부 시험] 실제 GPU 상태(공유 칸) — 다른 작업 모두 끝나지 않은 일 없음
+        (gt::sig_event ? gt::peers_all_idle()     // 실제 GPU 상태(공유 칸) — 다른 작업 모두 끝나지 않은 일 없음
                        : (bless::peer_idle.load(std::memory_order_relaxed) &&
                           (now_us() - bless::peer_idle_at_us.load(std::memory_order_relaxed)) < 20000 /*2틱*/))) {
-      // [내부 시험] 편승 비중 상한 — 계약 소비 대비 편승 누적이 cap 을 넘으면 닫는다.
+      // 편승 비중 상한 — 계약 소비 대비 편승 누적이 cap 을 넘으면 닫는다.
       const int64_t cap = bless::wc_cap_pct.load(std::memory_order_relaxed);
       if (cap > 0 &&
           bless::wc_extra_us.load(std::memory_order_relaxed) * 100 >=
@@ -708,16 +708,16 @@ struct ScopedCtxGuard {
     int base = bless::route.load(std::memory_order_relaxed);
     int r = (override_route >= 0) ? override_route : base;
     target = (r==bless::UNLIMITED) ? bless::ctx_unlimited : bless::ctx_limited;
-    if (target == nullptr) {   // [내부 시험 O-3] limited 생성 실패 → 명시적 폴백
+    if (target == nullptr) {   // limited 생성 실패 → 명시적 폴백
       target = bless::ctx_unlimited;
-      // [내부 시험] mps_env 모드의 ctx 부재는 폴백(실패)이 아니라 의도된 위임 경로 —
+      // mps_env 모드의 ctx 부재는 폴백(실패)이 아니라 의도된 위임 경로 —
       // O-3 폴백 카운터를 오염시키지 않는다.
       if (bless::space_mode.load(std::memory_order_relaxed) == bless::SPACE_CTX)
         bless::fallback_launches.fetch_add(1, std::memory_order_relaxed);
     }
-    // [내부 시험 O-6] 공간 제한이 실제로 적용되지 않은 상태(limited ctx 생성 실패 =
+    // 공간 제한이 실제로 적용되지 않은 상태(limited ctx 생성 실패 =
     // 무-MPS 환경)에서는 컨텍스트 전환이 아무 이득이 없다. 그런데 전환을 하면
-    // ★앱이 자기 컨텍스트에서 만든 비-default 스트림이 무효 핸들이 되어
+    // 앱이 자기 컨텍스트에서 만든 비-default 스트림이 무효 핸들이 되어
     // (CUDA_ERROR_INVALID_HANDLE) 멀티스트림 워크로드가 즉시 크래시한다
     // (default stream 은 컨텍스트별 특수 핸들이라 무증상 — 그래서 단일 스트림
     // 워크로드에서만 검증돼 온 것). 실효 없는 전환을 생략해 멀티스트림 호환을
@@ -790,12 +790,12 @@ static void attach_runtime_if_needed() {
 
 // safe (re)create LIMITED only if no allocations yet
 static void reconf_limited_ctx(int new_sms) {
-  // [내부 시험] mps_env 모드: 제한 ctx 를 만들지 않는다. limited_applied=0 이므로
-  // ScopedCtxGuard 가 전환을 생략(내부 시험 경로) — 공간 제한은 스폰 시점에 주입된
-  // CUDA_MPS_ACTIVE_THREAD_PERCENTAGE 를 MPS 서버가 해석한다. 내부 시험 PoC 4/4 ·
-  // 내부 시험 훈련 12/12 정상이 이 경로다.
+  // mps_env 모드: 제한 ctx 를 만들지 않는다. limited_applied=0 이므로
+  // ScopedCtxGuard 가 전환을 생략(경로) — 공간 제한은 스폰 시점에 주입된
+  // CUDA_MPS_ACTIVE_THREAD_PERCENTAGE 를 MPS 서버가 해석한다. 시험 PoC 4/4 ·
+  // 시험 훈련 12/12 정상이 이 경로다.
   if (bless::space_mode.load(std::memory_order_relaxed) == bless::SPACE_QMD) {
-    // [내부 시험 Q-1] QMD 모드: 콜백을 걸고 BLESS_LIMIT_PCT 만큼 TPC 를 연다.
+    // QMD 모드: 콜백을 걸고 BLESS_LIMIT_PCT 만큼 TPC 를 연다.
     int pct = 50;
     if (const char* e = getenv("BLESS_LIMIT_PCT")) { int v = atoi(e); if (v > 0 && v <= 100) pct = v; }
     if (kraken_qmd_setup()) {
@@ -837,7 +837,7 @@ static void reconf_limited_ctx(int new_sms) {
   CUresult rc = bless_ctx_create(&bless::ctx_limited, &p, 1, 0, bless::dev,
                                  &ctx_entry);
   if (rc != CUDA_SUCCESS || bless::ctx_limited == nullptr) {
-    // [내부 시험 O-3] 조용한 실패 금지: SM exec affinity 는 MPS 하에서만 지원 —
+    // 조용한 실패 금지: SM exec affinity 는 MPS 하에서만 지원 —
     // 생성 실패를 감지해 폴백 상태를 기록하고 명확히 경고한다.
     bless::ctx_limited = nullptr;
     bless::limited_applied.store(0);
@@ -853,7 +853,7 @@ static void reconf_limited_ctx(int new_sms) {
       got = q.param.smCount.val;
     cuCtxPopCurrent(&prev);
     bless::limited_applied.store(1);
-    // 요청값 echo 금지 — 적용값을 조회해 함께 출력 (내부 시험)
+    // 요청값 echo 금지 — 적용값을 조회해 함께 출력
     fprintf(stderr, "[libbless] limited ctx applied sm_affinity=%d (verified=%d, entry=%s)\n",
             new_sms, got, ctx_entry ? ctx_entry : "?");
   }
@@ -870,13 +870,13 @@ static void ensure_init() {
   cuDeviceGet(&bless::dev, 0);
   cuDeviceGetAttribute(&bless::total_sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, bless::dev);
 
-  // [내부 시험] 공간 제한 위임 방식 선택. 기본 ctx(하위호환 — 기존 동작 무변경).
+  // 공간 제한 위임 방식 선택. 기본 ctx(하위호환 — 기존 동작 무변경).
   // 미지의 값은 무음 수용 금지(PRS2 정신) — 경고 후 기본값.
   if (const char* m = getenv("BLESS_SPACE_MODE")) {
     if (!strcmp(m, "mps_env")) {
       bless::space_mode.store(bless::SPACE_MPS_ENV);
     } else if (!strcmp(m, "qmd")) {
-      // [내부 시험 Q-1] QMD 모드 — 미문서 인터페이스이므로 드라이버 버전을 확인한다.
+      // QMD 모드 — 미문서 인터페이스이므로 드라이버 버전을 확인한다.
       //   검증본과 다르면 **진입을 거부하고** 기본(ctx)으로 남는다. 조용히 무시하지 않는다.
       // 드라이버 확인 — 컨테이너에는 /proc/driver/nvidia 가 없는 것이 보통이므로
       //   env(BLESS_QMD_DRIVER)를 먼저 본다. 호스트 측이 주입하는 값이다.
@@ -894,7 +894,7 @@ static void ensure_init() {
         }
       }
       if (!drv[0]) {
-        // ★미문서 인터페이스다. 버전을 모르면 **거부**가 안전하다.
+        // 미문서 인터페이스다. 버전을 모르면 **거부**가 안전하다.
         //   강제하려면 BLESS_QMD_FORCE=1 로 명시해 책임을 호출자에게 옮긴다.
         if (getenv("BLESS_QMD_FORCE") && getenv("BLESS_QMD_FORCE")[0] == '1') {
           fprintf(stderr, "[libbless][경고] QMD: 드라이버 버전 미확인이나 "
@@ -940,10 +940,10 @@ static void ensure_init() {
   // LIMITED ctx
   reconf_limited_ctx(init_sms);
 
-  // [내부 시험 R-1] ★class 선언을 **소켓 생성보다 먼저** 쓴다.
+  // class 선언을 **소켓 생성보다 먼저** 쓴다.
   //   근본 원인: feeder 는 소켓(bless-*.sock)이 보이면 그 테넌트를 등록·판정하는데,
   //   class 기록이 소켓 생성 뒤에 있어 소켓을 본 시점에 class 가 아직 없을 수 있었다
-  //   (내부 시험 회귀의 짝짓기 간헐 실패). 순서를 뒤집으면 **소켓이 보이는 순간 class 는
+  //   (회귀의 짝짓기 간헐 실패). 순서를 뒤집으면 **소켓이 보이는 순간 class 는
   //   이미 파일에 있다** — 대기 시간을 늘리는 대신 경합 자체를 없앤다.
   //   (class 기록은 getenv+fopen 뿐이라 CUDA 컨텍스트에 의존하지 않는다)
   if (const char* cl = getenv("BLESS_CLASS_LOG")) {
@@ -954,19 +954,19 @@ static void ensure_init() {
         fclose(cf);
         fprintf(stderr, "[libbless] workload_class=%s → %s (relaxed 분류 선언)\n", wc, cl);
       } else {
-        // [내부 시험 T-5] 조용한 폴백 금지
+        // 조용한 폴백 금지
         fprintf(stderr, "[libbless][경고] class 파일 기록 실패 path=%s — "
                         "짝짓기 판정이 이 테넌트를 미선언으로 본다\n", cl);
       }
     }
   }
 
-  // ── [내부 시험 3부] KRAKEN_PRIORITY 소비 — 지금까지 소비처가 0이었다 ──────
+  // ── KRAKEN_PRIORITY 소비 — 지금까지 소비처가 0이었다 ──────
   //   webhook 이 annotation `kraken.keti.re.kr/priority` 를 이 env 로 주입하는데
-  //   (내부 시험 K03) 읽는 곳이 없어 외부 스케줄링 계층가 값을 달아도 아무 일도 없었다.
+  //   읽는 곳이 없어 외부 스케줄링 계층이 값을 달아도 아무 일도 없었다.
   //   매핑(규격 반영 대상): high→URGENT(0) · med|medium|normal→NORMAL(1) ·
   //   low→BACKGROUND(2). 미선언은 보통, 잘못된 값도 보통으로 떨어뜨리고 경고한다
-  //   (실패로 막지 않는다 — 지시서 3부).
+  //   (실패로 막지 않는다).
   if (const char* pr = getenv("KRAKEN_PRIORITY")) {
     int p = -1;
     if (!strcasecmp(pr, "high"))                                   p = bless::URGENT;
@@ -976,7 +976,7 @@ static void ensure_init() {
     if (p >= 0) {
       bless::current_priority.store(p, std::memory_order_release);
       fprintf(stderr, "[libbless] priority=%d (%s) ← KRAKEN_PRIORITY=%s "
-                      "(annotation 배선, 내부 시험)\n",
+                      "(annotation 배선)\n",
               p, p==0 ? "URGENT" : (p==1 ? "NORMAL" : "BACKGROUND"), pr);
     } else if (pr[0]) {
       // [T-5] 조용히 넘기지 않는다
@@ -1009,8 +1009,8 @@ static void ensure_init() {
     }
   }
 
-  // mem quota — env 소비 (내부 시험 O-5): BLESS_MEM_QUOTA_MB 는 device-plugin 이
-  // Allocate 때 주입하는 채널(내부 시험)인데 기존에는 소켓 명령(mem_quota)만 읽어
+  // mem quota — env 소비: BLESS_MEM_QUOTA_MB 는 device-plugin 이
+  // Allocate 때 주입하는 채널인데 기존에는 소켓 명령(mem_quota)만 읽어
   // K8s 경로 전체가 무집행이었다. 소켓 명령은 이후에도 우선(런타임 재설정).
   if (const char* q = getenv("BLESS_MEM_QUOTA_MB")) {
     long long mb = atoll(q);
@@ -1020,20 +1020,20 @@ static void ensure_init() {
     }
   }
 
-  // [내부 시험] sm_limit 3상태 — 판정은 이 로그로 한다(내부 시험 측정 함정 교훈):
+  // sm_limit 3상태 — 판정은 이 로그로 한다(측정 함정 교훈):
   //   applied / FALLBACK-unlimited (O-3) / delegated-mps-env
   fprintf(stderr, "[libbless] init: total_sms=%d, limited=%d, sm_limit=%s, sock=%s\n",
           bless::total_sms, bless::limited_sms.load(),
           bless::space_mode.load() == bless::SPACE_MPS_ENV ? "delegated-mps-env"
             : bless::limited_applied.load() ? "applied" : "FALLBACK-unlimited (O-3)",
           bless::sock_path.c_str());
-  // [내부 시험] O-7 예방 breadcrumb: 훈련 워크로드 감지는 launch 파라미터에 커널
-  // 이름/형상이 없어 불가(내부 시험) — 대신 위험 조건(ctx 실적용)에서 1줄 고지.
+  // O-7 예방 breadcrumb: 훈련 워크로드 감지는 launch 파라미터에 커널
+  // 이름/형상이 없어 불가 — 대신 위험 조건(ctx 실적용)에서 1줄 고지.
   if (bless::limited_applied.load())
     fprintf(stderr, "[libbless] notice: ctx affinity 적용 상태 — 훈련 워크로드는 "
                     "hang 위험(O-7). 훈련은 BLESS_SPACE_MODE=mps_env 권장\n");
 
-  // [내부 시험] time_stats 파일 발화 경로 — feeder occupancy 가 이 파일을 읽는다.
+  // time_stats 파일 발화 경로 — feeder occupancy 가 이 파일을 읽는다.
   if (const char* sl = getenv("BLESS_STATS_LOG")) {
     if (sl[0]) {
       bless::stats_log = fopen(sl, "a");
@@ -1042,41 +1042,41 @@ static void ensure_init() {
     }
   }
 
-  // [내부 시험] 워크로드 클래스 선언 파일 발화 — relaxed 자동 분류용. 파드가 env
+  // 워크로드 클래스 선언 파일 발화 — relaxed 자동 분류용. 파드가 env
   // KRAKEN_WORKLOAD_CLASS=compute|memory 로 선언하면 여기서 class 파일에 1회 기록,
   // bless_feeder(wirer)가 쌍 판정(aggressor+victim 공존 시 victim 해제)에 쓴다.
-  // ★선언 기반이라 남용 가능(memory 선언=gate 해제 유리) — 관측 검증은 MPS 하
-  //   DCGM 프로세스 귀속 불가로 미구현(내부 시험 A-1). 안전 기본값은 미선언=strict.
-  // [내부 시험] 시간축 WC 시제 opt-in. 기본 꺼짐 = 기존 동작 불변.
+  // 선언 기반이라 남용 가능(memory 선언=gate 해제 유리) — 관측 검증은 MPS 하
+  //   DCGM 프로세스 귀속 불가로 미구현. 안전 기본값은 미선언=strict.
+  // 시간축 WC 시제 opt-in. 기본 꺼짐 = 기존 동작 불변.
   if (const char* wcv = getenv("BLESS_TIME_WC")) {
     if (wcv[0] == '1') {
       bless::wc_on.store(true, std::memory_order_relaxed);
-      fprintf(stderr, "[libbless] time_wc=on (편승 분리 회계 — 내부 시험 시제)\n");
+      fprintf(stderr, "[libbless] time_wc=on (편승 분리 회계 — 시제)\n");
     }
   }
-  // [내부 시험] 편승 비중 상한 opt-in — 미지정 0 = 원형(무제한).
+  // 편승 비중 상한 opt-in — 미지정 0 = 원형(무제한).
   if (const char* cv = getenv("BLESS_TIME_WC_CAP_PCT")) {
     long v = atol(cv);
     if (v > 0 && v <= 100) {
       bless::wc_cap_pct.store(v, std::memory_order_relaxed);
-      fprintf(stderr, "[libbless] time_wc_cap=%ld%% (편승 비중 상한 — 내부 시험)\n", v);
+      fprintf(stderr, "[libbless] time_wc_cap=%ld%% (편승 비중 상한)\n", v);
     }
   }
-  // [내부 시험 3-B] 게이트 이벤트 로그 opt-in — 기본 꺼짐 = 기존 동작 불변.
+  // 게이트 이벤트 로그 opt-in — 기본 꺼짐 = 기존 동작 불변.
   if (const char* ev = getenv("BLESS_GATE_EVLOG")) {
     if (ev[0]) {
       bless::gate_ev = fopen(ev, "a");
       if (bless::gate_ev)
-        fprintf(stderr, "[libbless] gate_evlog=%s (차단/해제 이벤트 — 내부 시험 3-B)\n", ev);
+        fprintf(stderr, "[libbless] gate_evlog=%s (차단/해제 이벤트)\n", ev);
       else
         fprintf(stderr, "[libbless] gate_evlog 열기 실패: %s\n", ev);
     }
   }
 
-  // [내부 시험] 변형 env(BLESS_CHARGE · BLESS_WC_SIGNAL · BLESS_WC_DIR · BLESS_GT_TICK_US · BLESS_GT_TRACE). 없으면 정본 동작
+  // 선택 기능 env(BLESS_CHARGE · BLESS_WC_SIGNAL · BLESS_WC_DIR · BLESS_GT_TICK_US · BLESS_GT_TRACE). 없으면 기존 동작
   gt::init_env();
 
-  // [내부 시험 D-2] 게이트 전환 계측 opt-in. 기본 꺼짐 = 기존 동작 불변.
+  // 게이트 전환 계측 opt-in. 기본 꺼짐 = 기존 동작 불변.
   if (const char* gmv = getenv("BLESS_GATE_METRICS")) {
     if (gmv[0] == '1') {
       bless::gate_metrics_on.store(true, std::memory_order_relaxed);
@@ -1178,7 +1178,7 @@ static void start_control_server(const std::string& path) {
         bless::credit_mode.store(m, std::memory_order_release);
         fprintf(stderr, "[libbless] credit_mode=%d (%s)\n", m, m?"TIME":"KERNEL");
       }
-      // 시간 크레딧 설정 (마이크로초). [내부 시험 보강 ①] 음수 = 무제한 플래그로 분리
+      // 시간 크레딧 설정 (마이크로초). 음수 = 무제한 플래그로 분리
       else if (!strncmp(buf,"time_credit ",12)) {
         int64_t t = atoll(buf+12);
         if (t < 0) {
@@ -1209,7 +1209,7 @@ static void start_control_server(const std::string& path) {
       else if (!strncmp(buf,"time_add ",9)) {
         int64_t add = atoll(buf+9);
         bless::time_credit_us.fetch_add(add, std::memory_order_acq_rel);
-        gt::cap_credit();   // [내부 시험] 적립 상한(BLESS_CREDIT_CAP_US, 기본 0 = 상한 없음 → 아무것도 안 함)
+        gt::cap_credit();   // 적립 상한(BLESS_CREDIT_CAP_US, 기본 0 = 상한 없음 → 아무것도 안 함)
       }
       // 통계 조회
       else if (!strncmp(buf,"time_stats",10)) {
@@ -1220,7 +1220,7 @@ static void start_control_server(const std::string& path) {
                 (long long)bless::avg_kernel_time_us.load(),
                 (long long)bless::total_time_us.load(),
                 (long long)bless::kernel_seq.load());
-        // [내부 시험] feeder occupancy 파싱용 파일 발화 (read_time_stats 정규식 호환:
+        // feeder occupancy 파싱용 파일 발화 (read_time_stats 정규식 호환:
         // "total=<μs> kernels=<n>"). 매번 flush — 피더가 즉시 읽는다.
         if (bless::stats_log) {
           fprintf(bless::stats_log, "total=%lld kernels=%lld\n",
@@ -1228,16 +1228,16 @@ static void start_control_server(const std::string& path) {
                   (long long)bless::kernel_seq.load());
           fflush(bless::stats_log);
         }
-        if (gt::stats_on) {                                   // [내부 시험] 변형 통계 줄(별도 이름)
+        if (gt::stats_on) {                                   // 선택 기능 통계 줄(별도 이름)
           if (bless::stats_log) gt::stats_line(bless::stats_log);
         }
       }
-      // [내부 시험] 판정 때 읽은 상대 칸 나이 표본을 비운다(측정 구간 시작에 보낸다 — ctlcheck 의 time_stats 2 s 와 무관하게)
+      // 판정 때 읽은 상대 칸 나이 표본을 비운다(측정 구간 시작에 보낸다 — ctlcheck 의 time_stats 2 s 와 무관하게)
       else if (!strncmp(buf,"gt_age_reset",12)) {
         gt::stats_reset_ages();
       }
 
-      // [내부 시험] WC peer 유휴 신호 수신 + 통계
+      // WC peer 유휴 신호 수신 + 통계
       else if (!strncmp(buf,"peer_idle",9)) {
         int v = atoi(buf+9);
         bless::peer_idle.store(v != 0, std::memory_order_relaxed);
@@ -1254,7 +1254,7 @@ static void start_control_server(const std::string& path) {
       }
 
       // -------- 컨텍스트 스위칭 통계 ----------
-      // [내부 시험 D-2] 게이트 전환 통계 — 전환 1회당 비용을 여기서 낸다.
+      // 게이트 전환 통계 — 전환 1회당 비용을 여기서 낸다.
       else if (!strncmp(buf,"gate_stats",10)) {
         const long long n  = bless::gate_block_count.load();
         const long long tt = bless::gate_block_total_us.load();
@@ -1334,7 +1334,7 @@ static void start_control_server(const std::string& path) {
         bless::preempt_requested.store(true, std::memory_order_release);
         fprintf(stderr, "[libbless] urgent preemption requested\n");
       }
-      // [내부 시험] 대출 한도 설정 — feeder 가 arm 시 TICK_S 1주기분을 내려보낸다.
+      // 대출 한도 설정 — feeder 가 arm 시 TICK_S 1주기분을 내려보낸다.
       //   코드 기본값(10000us)과 같은 값이라 둘이 어긋나지 않는다.
       else if (!strncmp(buf,"urgent_limit ",13)) {
         long long v = atoll(buf+13);
@@ -1343,7 +1343,7 @@ static void start_control_server(const std::string& path) {
           fprintf(stderr, "[libbless] urgent_limit=%lldus\n", v);
         }
       }
-      // [내부 시험] 대출 관측 — 조용히 빌리면 계약이 언제 깨졌는지 모른다.
+      // 대출 관측 — 조용히 빌리면 계약이 언제 깨졌는지 모른다.
       else if (!strncmp(buf,"urgent_stats",12)) {
         fprintf(stderr, "[libbless] urgent: limit_us=%lld borrow_events=%lld "
                 "borrow_us=%lld denied=%lld credit=%lld priority=%d\n",
@@ -1389,7 +1389,7 @@ static void start_control_server(const std::string& path) {
                 (long long)bless::mmap_total_bytes.load());
       }
 
-      // [내부 시험 O-3] 공간 노브 실효 상태 조회 (syscall_stats 패턴)
+      // 공간 노브 실효 상태 조회 (syscall_stats 패턴)
       else if (!strncmp(buf,"sm_stats",8)) {
         fprintf(stderr, "[libbless] sm: space_mode=%s requested_pct=%d limited_sms=%d "
                         "applied=%d fallback_launches=%lld total_sms=%d\n",
@@ -1400,9 +1400,9 @@ static void start_control_server(const std::string& path) {
       }
 
       // -------- reconf ----------
-      // [내부 시험] mps_env 모드에서는 공간 재설정이 프로세스 밖(MPS env, 스폰 시점
+      // mps_env 모드에서는 공간 재설정이 프로세스 밖(MPS env, 스폰 시점
       // 고정)에 있으므로 런타임 재설정 요청을 무음 no-op 이 아니라 명시 거부한다.
-      // [내부 시험 Q-2] QMD 런타임 재설정 — 이번 실험의 핵심.
+      // QMD 런타임 재설정 — 이번 실험의 핵심.
       //   mps_env 가 못 하는 것(실행 중 공간 몫 변경)을 여기서 한다.
       //   마스크는 전역 변수 대입뿐이고 실제 적용은 **다음 커널 런치의 콜백**에서 일어난다.
       //   → 진행 중인 커널은 건드리지 않는다(무중단).
@@ -1469,21 +1469,21 @@ static inline void kernel_credit_gate() {
   int cr = bless::credit_remain.load(std::memory_order_relaxed);
   if (__builtin_expect(cr < 0, 1)) return; // 무제한
 
-  // [내부 시험 결정 — Fix2/Fix3 영구 기각] 내부 시험 이 제안한 Fix2(청크 cur>>2)·
+  // 시험이 제안한 Fix2(청크 cur>>2)·
   // Fix3(credit_refill 이월+cap)는 이 커널-수 경로의 정밀도 보정안이었다.
   // 기각 근거(3): ① 제어 평면(controller feeder·device-plugin·bench)이
   // credit_set/credit_refill 을 호출하지 않는다 — 실사용 경로는 전부 TIME 모드
   // (time_mode 1 + time_add). ② Fix3 가 겨냥한 "덮어쓰기로 잔량 손실"은 시간
-  // 경로에 구조적으로 없다(time_add=누적, 내부 시험 보강 ② 로 적자도 이월).
-  // ③ 시간 경로 정확도가 이미 목표 달성: 2:1/1:2/3:1/★10:1 오차 0.0002~0.0008
-  // (내부 시험 §Phase 1). → 보류 종결. 커널 경로를 되살릴 일이 생기면 그때 재평가.
+  // 경로에 구조적으로 없다(time_add=누적, 보강 ② 로 적자도 이월).
+  // ③ 시간 경로 정확도가 이미 목표 달성: 2:1/1:2/3:1/10:1 오차 0.0002~0.0008
+  // (1). → 보류 종결. 커널 경로를 되살릴 일이 생기면 그때 재평가.
   static thread_local int tl_burst = 0;
   if (__builtin_expect(tl_burst > 0, 1)) { --tl_burst; return; }
 
   constexpr int BURST = 16;
   int waited = 0;
 
-  // [내부 시험 Fix 1] 언더플로 클램프: fetch_sub(BURST)+undo는 잔량<BURST일 때
+  // 언더플로 클램프: fetch_sub(BURST)+undo는 잔량<BURST일 때
   // credit_remain을 음수로 만들고, 그 음수가 다음 게이트에서 cr<0 "무제한"으로
   // 오인되어 비례가 깨졌다. CAS로 정확히 min(cur,BURST)만 차감하여 0 미만으로
   // 내려가지 않게 한다. 이제 cr<0는 오직 credit_off(-1) 센티넬에서만 발생.
@@ -1616,7 +1616,7 @@ extern "C" cudaError_t cudaLaunchKernel(const void *hostFunc,
   }
 
   ScopedCtxGuard s; // route만 고려 (boost는 경로에 영향 X)
-  const bool gtc = gt::charge_gpu && mode == 1;       // [내부 시험] 무장된 뒤에만 잰다(정본도 무장 전은 청구 없음)
+  const bool gtc = gt::charge_gpu && mode == 1;       // 무장된 뒤에만 잰다(원본도 무장 전은 청구 없음)
   if (gtc) gt::pre_launch((CUstream)stream, tl_gt_ride ? 1 : 0);
   cudaError_t result = real_cudaLaunchKernel(hostFunc, gridDim, blockDim, args, sharedMem, stream);
   if (gtc) gt::post_launch((CUstream)stream);
@@ -1680,7 +1680,7 @@ extern "C" CUresult cuLaunchKernel(CUfunction f,
   }
 
   ScopedCtxGuard s;
-  const bool gtc = gt::charge_gpu && mode == 1;       // [내부 시험]
+  const bool gtc = gt::charge_gpu && mode == 1;
   if (gtc) gt::pre_launch(hStream, tl_gt_ride ? 1 : 0);
   CUresult result = real_cuLaunchKernel(f, gridX, gridY, gridZ,
                              blockX, blockY, blockZ,
@@ -1750,7 +1750,7 @@ extern "C" cudaError_t cudaMallocManaged(void **p, size_t n, unsigned int f){
 }
 extern "C" cudaError_t cudaMemcpy(void *d,const void *s,size_t c,cudaMemcpyKind k){
   ensure_init();
-  if (gt::src == gt::SRC_EVENT && bless::credit_mode.load(std::memory_order_relaxed) == 1) {   // [내부 시험] 복사는 따로 잰다(CUPTI 모드는 MEMCPY 기록)
+  if (gt::src == gt::SRC_EVENT && bless::credit_mode.load(std::memory_order_relaxed) == 1) {   // 복사는 따로 잰다(CUPTI 모드는 MEMCPY 기록)
     CUevent cs = nullptr, ce = nullptr;
     gt::pre_copy((CUstream)0, &cs, &ce);
     cudaError_t r = real_cudaMemcpy(d,s,c,k);
@@ -1761,7 +1761,7 @@ extern "C" cudaError_t cudaMemcpy(void *d,const void *s,size_t c,cudaMemcpyKind 
 }
 extern "C" cudaError_t cudaMemcpyAsync(void *d,const void *s,size_t c,cudaMemcpyKind k,cudaStream_t st){
   ensure_init();
-  if (gt::src == gt::SRC_EVENT && bless::credit_mode.load(std::memory_order_relaxed) == 1) {   // [내부 시험]
+  if (gt::src == gt::SRC_EVENT && bless::credit_mode.load(std::memory_order_relaxed) == 1) {
     CUevent cs = nullptr, ce = nullptr;
     gt::pre_copy((CUstream)st, &cs, &ce);
     cudaError_t r = real_cudaMemcpyAsync(d,s,c,k,st);
@@ -1780,7 +1780,7 @@ extern "C" cudaError_t cudaStreamDestroy(cudaStream_t st){
 }
 extern "C" cudaError_t cudaGraphLaunch(cudaGraphExec_t g, cudaStream_t st){
   ensure_init();
-  if (gt::charge_gpu && bless::credit_mode.load(std::memory_order_relaxed) == 1) {   // [내부 시험] 게이트 없음(정본과 같음), 시간만 잰다
+  if (gt::charge_gpu && bless::credit_mode.load(std::memory_order_relaxed) == 1) {   // 게이트 없음(원본과 같음), 시간만 잰다
     gt::pre_launch((CUstream)st, 0);
     cudaError_t r = real_cudaGraphLaunch(g, st);
     gt::post_launch((CUstream)st);
@@ -1790,7 +1790,7 @@ extern "C" cudaError_t cudaGraphLaunch(cudaGraphExec_t g, cudaStream_t st){
 }
 extern "C" cudaError_t cudaDeviceSynchronize(){
   ensure_init(); attach_runtime_if_needed();
-  const bool gtc = gt::charge_gpu && bless::credit_mode.load(std::memory_order_relaxed) == 1;   // [내부 시험]
+  const bool gtc = gt::charge_gpu && bless::credit_mode.load(std::memory_order_relaxed) == 1;
   if (gtc) gt::before_sync((CUstream)0, true);
   cudaError_t ret = real_cudaDeviceSynchronize();
   if (gtc) gt::after_sync((CUstream)0, true);
@@ -1804,7 +1804,7 @@ extern "C" cudaError_t cudaDeviceSynchronize(){
 }
 extern "C" cudaError_t cudaStreamSynchronize(cudaStream_t st){
   ensure_init(); attach_runtime_if_needed();
-  const bool gtc = gt::charge_gpu && bless::credit_mode.load(std::memory_order_relaxed) == 1;   // [내부 시험]
+  const bool gtc = gt::charge_gpu && bless::credit_mode.load(std::memory_order_relaxed) == 1;
   if (gtc) gt::before_sync((CUstream)st, false);
   cudaError_t ret = real_cudaStreamSynchronize(st);
   if (gtc) gt::after_sync((CUstream)st, false);

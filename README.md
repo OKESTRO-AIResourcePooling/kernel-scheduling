@@ -21,7 +21,7 @@ GPU는 CUDA 호출을 가로채 커널 단위로, NPU는 벤더 런타임에 개
 | `runtime/gating/` | Killer-Op 게이팅 — 무거운 커널을 제출 전 블로킹 + 스트림 동기화 |
 | `runtime/timeslice/` | 라운드 관리, 타임슬라이스 배분 |
 | `runtime/resource/` | 가상 SM · 가상 메모리 회계 |
-| `runtime/hooks/` | CUDA / CUPTI 훅 |
+| `runtime/hooks/` | CUDA 훅 |
 | `runtime/npu_proxy/` | NPU 요청 게이트 — PE를 소유한 대행 프로세스(`npu_proxy.py`), 게이트 코어(`gate_core.py`), 클라이언트 |
 | `runtime/shm/`, `runtime/include/` | 공유 메모리 클라이언트 · 헤더 (컨트롤러와 상태 공유) |
 
@@ -92,8 +92,11 @@ GPU는 CUDA 호출을 가로채 커널 단위로, NPU는 벤더 런타임에 개
 ```bash
 cd runtime/libbless && make                                  # CUDA 인터셉션 라이브러리 (CUDA_HOME 기본 /usr/local/cuda)
 cd runtime/libbless && make CUDA_HOME=/usr/local/cuda-12.9   # CUDA 12.x — CUPTI 헤더는 extras/CUPTI/include 에서 찾는다
-cd runtime && make                                           # gating_lib.so
+cd runtime && make                                           # gating_lib.so (아래 주의)
 ```
+
+> `gating_lib.so`는 공유 메모리 헤더 `shm/kraken_shm.h`를 쓴다. 이 헤더는 `Resource-manager` 저장소에 있으므로,
+> 그 저장소의 `shm/` 폴더를 이 저장소 최상위(`runtime/` 옆)에 두고 빌드한다. `libbless`는 단독으로 빌드된다.
 
 요구 사항: CUDA 12.0 이상(CUPTI 헤더 포함 툴킷), Compute Capability 7.0 이상 NVIDIA GPU, Python 3.8 이상
 

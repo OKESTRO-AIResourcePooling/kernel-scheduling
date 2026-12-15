@@ -2,7 +2,7 @@
 // killer op 진입/탈출 시 CPU-side 게이팅 로직
 //
 // 설계 근거 (DD-12):
-//   - CUDA Event 방식(Exp16)은 단일 프로세스 전용
+//   - CUDA Event 방식(시험)은 단일 프로세스 전용
 //   - 멀티 프로세스: shm atomic + CPU spin으로 제출 전 대기
 //   - gate_killer_enter(): 커널 제출 전 조건 검사 및 대기
 //   - gate_killer_exit():  time_remain 차감, gate_state 해제

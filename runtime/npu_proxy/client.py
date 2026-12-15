@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""npu-proxy 테넌트 클라이언트 (벤치 겸 참조 구현, 내부 시험 → 내부 시험 재접속).
+"""npu-proxy 테넌트 클라이언트 (벤치 겸 참조 구현, → 재접속).
 
 폐루프·미결 depth 건 파이프라인: 커넥션 1개 위에서 depth 건을 선제출하고
 응답 수신 시마다 재제출. 지연 = 제출→응답수신 (FIFO 보존이므로 순서 매칭).
 
-★재접속 정책 (내부 시험 — 프록시 재기동 내성):
+재접속 정책 (프록시 재기동 내성):
   · 연결 끊김(EOF/OSError) 감지 → 지수 백오프(0.2s→최대 3.2s) 재연결, 핸드셰이크
     (테넌트 ID 유지) 재수행. 프록시는 같은 테넌트의 재등록을 수용한다
     (ensure_tenant 가 멱등 — 소켓/로그 재사용).
@@ -105,7 +105,7 @@ def main():
     ap.add_argument("--tag", default=None)
     ap.add_argument("--out-dir", default="logs")
     ap.add_argument("--no-reconnect", action="store_true",
-                    help="재접속 비활성 (내부 시험 이전 동작 재현용)")
+                    help="재접속 비활성 (이전 동작 재현용)")
     a = ap.parse_args()
     tag = a.tag or a.tenant
     os.makedirs(a.out_dir, exist_ok=True)

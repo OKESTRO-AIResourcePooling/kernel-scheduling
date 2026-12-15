@@ -1,69 +1,62 @@
-# libbless — kraken/runtime 내재화 본 (시분할 토큰버킷 인터셉터)
+# libbless — CUDA 인터셉션 런타임
 
-## 출처 (정본)
-- **KETI-Resource-Disaggregation / `pooling-kernel-scheduling`** 의 libbless 정본
-  (원본 경로: `archive/pooling-kernel-scheduling/libbless/libbless.cpp`, 1219줄).
-- 본 폴더는 그 **검증 끝난 정본을 kraken/runtime 안으로 복사(self-contained)** 한 것.
-  원본 archive/ 는 그대로 유지(이동 아님).
+`LD_PRELOAD`로 워크로드 프로세스에 적재되어 CUDA 커널 발사 · 메모리 · 동기화 API를 가로채고,
+테넌트별 **시간 크레딧 게이트 · 메모리 쿼터 · SM 공간 분할**을 적용한다. 워크로드 코드는 고치지 않는다.
+몫(크레딧)은 `Resource-manager`의 크레딧 피더가 주기마다 제어 소켓으로 넣는다.
 
-## 적용된 수정 (내부 시험 검증 → 내부 시험 정본 반영)
-1. **line 308 stray `']'` 오타 수정** (`}]`→`}`). 이 오타 때문에 정본 소스가 빌드 불가였음.
-2. **Fix1 — credit 게이트 언더플로 클램프** (`kernel_credit_gate`).
-   기존 `fetch_sub(BURST)`+undo는 잔량<BURST일 때 `credit_remain`을 음수로 만들고
-   그 음수가 다음 게이트에서 `cr<0`="무제한"으로 오인되어 시분할 비례가 깨졌다.
-   → CAS로 정확히 `min(cur,BURST)`만 차감(0 미만 금지)하도록 수정.
-   효과: GPU 런치 천장 이내(in-envelope)에서 weight 비례 시분할이 정확·결정적
-   (2:1→0.667, 3:1→0.750). 상세: `kraken/reports/내부 시험_credit_gate_fairness_230/`.
+## 빌드
 
-## 적용된 수정 2 (내부 시험 검증 → 내부 시험 정본 반영, 2026-07-04)
-3. **time_credit 보강 3건** (`time_credit_gate`/`time_batch_end_and_charge`/소켓 핸들러):
-   - **무제한 플래그 분리** (`time_unlimited` atomic) — 원본은 `credit<0`=무제한이라
-     차감으로 적자가 되는 순간 게이트·차감이 모두 우회(내부 시험 실측: 가중 전부 무효과).
-     적자는 "빚"으로 게이트를 계속 막고, 무제한은 플래그로만 표현.
-   - **차감 무조건화** — 무제한이 아니면 적자로도 차감(빚 이월). 원본 `credit≥0` 조건 제거.
-   - **대기 전 배치 청구** — 게이트 대기 직전 열린 배치를 청구·마감. 대기 시간이
-     사용으로 청구되던 결함(청구≈벽시계 전체) 차단.
-   효과: 이종 페어(prefill×decode) 시간 비율 제어 성립 — 목표 점유 0.333~0.750 에
-   오차 ≤0.007, 시간×SM(MPS) 직교, 3-tenant 3-way 확장(오차 ≤0.006).
-   상세: `kraken/reports/내부 시험_time_credit_230/`(검증) · `내부 시험_generalization_230/`(일반화)
-   · `내부 시험_canonical_time_reflect_230/`(정본 반영·재현·회귀).
-
-## 미반영 상태 (★ 범위 밖, 추후 별도 결정)
-- **Fix2 (청크 입도 `cur>>2`)** — 미반영.
-- **Fix3 (`credit_refill` 이월+cap 명령 + 스케줄러 전환)** — 미반영.
-  → 본 내재화 본은 **오타 + Fix1 + time_credit 보강 3건** (= 내부 시험 정본 반영본).
-
-## 파일
-| 파일 | md5 | 비고 |
-|---|---|---|
-| `libbless.cpp` | `ee7e63e76c6d42075980fbede7bb72eb` | 정본 소스(오타+Fix1+time 보강 3건) |
-| `libbless.so` | `715023af3dbbd146d3646cba85bb3f8d` | 소스에서 재빌드(60424 B) — 내부 시험 검증 빌드와 byte-identical |
-| `libbless.cpp.bak` / `libbless.so.bak` | `daa4a6fa…` / `c7cfbce1…` | 내부 시험 반영 전 백업(롤백용, 내부 시험 반영본) |
-| `Makefile` | — | 빌드 (내부 시험 동일 플래그) |
-| `context_manager.hpp`, `routing.hpp` | — | Makefile 전제 파일(현 libbless.cpp는 직접 포함 안 함, 호환 위해 동봉) |
-
-구 계보(내부 시험내부 시험 문서·메모리의 "정본 md5 `daa4a6fa`/`c7cfbce1`")는 내부 시험 반영 시점까지의
-값 — 현재 정본은 위 표(`ee7e63e7`/`715023af`)가 기준. `archive/pooling-kernel-scheduling/libbless/`
-사본은 내부 시험 시점(`daa4a6fa`/`c7cfbce1`) 그대로 무변경(최신 정본은 본 폴더).
-
-## 빌드 (소스에서 재생성 가능 — 정본-바이너리 불일치 방지)
 ```bash
-cd kraken/runtime/libbless
-make            # = g++ -fPIC -O2 -std=c++17 -I/usr/local/cuda/include \
-                #       -o libbless.so libbless.cpp -shared -L/usr/local/cuda/lib64 \
-                #       -lcuda -lcudart -ldl -lpthread
-# 결과: libbless.so 60424 B (md5 715023af). rc=0.
-```
-요구: CUDA 12.x (`/usr/local/cuda`), g++ C++17. 동봉 `libbless.so`는 위 명령으로 언제든 재생성 가능.
-
-## 사용 (LD_PRELOAD 인터셉션)
-```bash
-LD_PRELOAD=.../kraken/runtime/libbless/libbless.so BLESS_TENANT=A python3 <workload>
-# 제어 소켓: /tmp/bless-{pid}.sock  (credit_set / mem_quota / set_route / time_* 등)
-# SM 비율(공간분할)은 MPS 데몬 하에서 BLESS_LIMIT_PCT로 실효 — 내부 시험 참조.
+make                                    # CUDA_HOME 기본 /usr/local/cuda
+make CUDA_HOME=/usr/local/cuda-12.9     # CUDA 12.x — CUPTI 헤더는 extras/CUPTI/include 에서 찾는다
 ```
 
-## 관련 실험
-- 내부 시험: libbless 4기능 베이스라인. 내부 시험: credit 게이트 3수정·envelope.
-- 내부 시험: 정본에 오타+Fix1 반영·재빌드. 내부 시험: MPS 하 SM 비율 실효.
-- 내부 시험(본 내재화): `kraken/reports/내부 시험_libbless_internalize_230/`.
+요구 사항: CUDA 12.0 이상(CUPTI 헤더 포함 툴킷), g++ (C++17). 산출물은 빌드 환경(드라이버 · glibc)에 종속적이므로
+배포 대상 노드에서 빌드한다. CUPTI 라이브러리는 선택 기능을 켤 때만 실행 중에 불러온다.
+
+## 사용
+
+```bash
+LD_PRELOAD=/path/to/libbless.so BLESS_TENANT=A python3 workload.py
+```
+
+프로세스마다 제어 소켓 `/tmp/bless-<pid>.sock`(UDS DGRAM)이 열린다.
+
+## 환경 변수
+
+| 변수 | 설명 |
+|---|---|
+| `BLESS_TENANT` | 테넌트 이름 |
+| `BLESS_MASTER` | 스케줄러 소켓 경로 — 지정하면 기동 시 HELLO 를 보낸다 |
+| `BLESS_MEM_QUOTA_MB` | 메모리 쿼터(MB) |
+| `BLESS_SPACE_MODE` | SM 공간 분할 방식. `mps_env` = MPS `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` 위임 |
+| `BLESS_LIMIT_PCT` | SM 비율(%) |
+| `KRAKEN_PRIORITY` | `high` / `normal` / `low` — 시간 게이트 우선순위 (`high`는 한도 안에서 크레딧 대출) |
+| `BLESS_TIME_WC` | `1`이면 시간축 work-conserving — 상대가 쉬면 크레딧 없이 통과(편승), 편승분은 계약 회계에서 분리 |
+| `BLESS_STATS_LOG` | 통계 줄을 덧붙일 파일 (피더가 점유를 읽는다) |
+| `BLESS_GATE_METRICS` | `1`이면 게이트 전환 계측 |
+
+선택 기능(기본 꺼짐) — 실제 GPU 시간 청구 · GPU 상태 기준 work-conserving · 적립 상한 · 편승 비중 상한 · 게이트 이벤트 로그:
+
+| 변수 | 설명 |
+|---|---|
+| `BLESS_CHARGE` | `wall`(기본) · `gpu`(CUPTI 커널 활동 기록으로 청구) · `gpu_cap`(GPU 시간 × SM 비율) |
+| `BLESS_CUPTI_LIB` | 불러올 libcupti 경로 (기본 `libcupti.so.12`). 못 불러오면 경고 후 벽시계 청구로 되돌린다 |
+| `BLESS_WC_SIGNAL`, `BLESS_WC_DIR` | `event` — 같은 GPU 다른 작업의 미완료 작업 여부(공유 칸)로 편승을 판정 |
+| `BLESS_CREDIT_CAP_US` | 크레딧 적립 상한(μs) |
+| `BLESS_TIME_WC_CAP_PCT` | 편승 비중 상한(%) |
+| `BLESS_GATE_EVLOG` | 게이트 차단 · 해제 이벤트 로그 파일 |
+
+## 제어 소켓 명령 (주요)
+
+| 명령 | 의미 |
+|---|---|
+| `time_mode <0\|1>` | 시간 게이트 해제 / 무장 |
+| `time_credit <us>` | 크레딧 잔고 설정 |
+| `time_add <us>` | 크레딧 주입 (피더가 주기마다) |
+| `time_unlimited` | 게이트 무제한 |
+| `time_stats` | 누적 점유 시간 · 커널 수 출력 |
+| `mem_quota <bytes>` | 메모리 쿼터 변경 |
+| `set_limit_pct <pct>` | SM 비율 변경 |
+| `priority_set <n>`, `urgent_limit <us>` | 우선순위 · 대출 한도 |
+| `wc_stats`, `gate_stats`, `mem_stats`, `ctx_stats`, `queue_stats`, `sm_stats` | 통계 |
