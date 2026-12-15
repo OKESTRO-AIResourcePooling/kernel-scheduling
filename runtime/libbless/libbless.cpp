@@ -254,6 +254,13 @@ namespace bless {
   static std::atomic<int64_t> gate_block_total_us{0};
   static std::atomic<int64_t> gate_block_max_us{0};       // 최대 컨텍스트 스위치 시간(us)
 
+  // ── [내부 시험 3-B] 게이트 차단/해제 이벤트 로그 (opt-in, 기본 꺼짐) ────────
+  //   BLESS_GATE_EVLOG=<경로> 일 때만. 줄 형식: B|pid|us / R|pid|us|대기us|사유.
+  //   같은 파드의 보조 프로세스(bash 등)도 libbless 를 적재하므로 append 로 열고
+  //   pid 를 줄에 병기한다(KTRACE %p 절단 함정의 회피 — plugin.go 주석 참조).
+  //   시계 = now_us(steady_clock) — 두 테넌트가 같은 호스트 시계라 교차 비교 가능.
+  static FILE* gate_ev{nullptr};
+
   // ── [내부 시험] 시간축 work-conserving 시제 (opt-in, 기본 꺼짐) ─────────────
   //   NPU gate_core 의 WC(편승=charged_extra 분리, 내부 시험)를 GPU 게이트로 이식한
   //   최소형. GPU 게이트는 남의 커널 실행을 모르므로 feeder 가 틱마다 관측한
@@ -266,6 +273,12 @@ namespace bless {
   static std::atomic<int64_t> peer_idle_at_us{0};
   static std::atomic<int64_t> wc_pass_count{0};
   static std::atomic<int64_t> wc_extra_us{0};
+  // [내부 시험 2부] 편승 비중 상한(%) — 재배치 방지. extra ≤ cap% × total(계약 소비).
+  //   유도: 대칭 만재에서 beat 회수에 실제 쓰인 편승 비중 = extra 5.68s / total 25.0s
+  //   ≈ 23% (내부 시험 G + 내부 시험 대칭 total 실측). 그 이상의 편승은 대칭 이득에
+  //   불필요한 몫 = 비대칭 재배치로 흐르는 몫. 0 = 무제한(원형 시제와 동일).
+  static std::atomic<int64_t> wc_cap_pct{0};
+  static std::atomic<int64_t> wc_cap_denied{0};
   // =============================================
 
   // ======== 우선순위 기반 커널 큐 시스템 ========
@@ -574,6 +587,12 @@ static inline void time_credit_gate() {
   const int64_t gt_t0 = gt::stats_on ? now_us() : 0;   // [내부 시험] 게이트 대기 시간
   struct GtWait { int64_t t0; ~GtWait() { if (t0) { gt::gate_wait_us.fetch_add(now_us() - t0, std::memory_order_relaxed);
                                                     gt::gate_blocks.fetch_add(1, std::memory_order_relaxed); } } } gt_w{gt_t0};
+  // [내부 시험 3-B] 차단 시작 이벤트 (opt-in — 미설정이면 분기 1회뿐)
+  const int64_t ev_t0 = bless::gate_ev ? now_us() : 0;
+  if (bless::gate_ev) {
+    fprintf(bless::gate_ev, "B|%d|%lld\n", getpid(), (long long)ev_t0);
+    fflush(bless::gate_ev);
+  }
   int waited = 0;
   // [내부 시험] 급함은 **한도 안으로 갚아지는 즉시** 재개한다(보통은 종전대로 0 초과).
   //   충전이 한도 경계를 밀어 올린 만큼만 나가므로 무한 대출이 되지 않는다 —
@@ -589,11 +608,25 @@ static inline void time_credit_gate() {
         (gt::sig_event ? gt::peers_all_idle()     // [내부 시험] 실제 GPU 상태(공유 칸) — 다른 작업 모두 끝나지 않은 일 없음
                        : (bless::peer_idle.load(std::memory_order_relaxed) &&
                           (now_us() - bless::peer_idle_at_us.load(std::memory_order_relaxed)) < 20000 /*2틱*/))) {
+      // [내부 시험] 편승 비중 상한 — 계약 소비 대비 편승 누적이 cap 을 넘으면 닫는다.
+      const int64_t cap = bless::wc_cap_pct.load(std::memory_order_relaxed);
+      if (cap > 0 &&
+          bless::wc_extra_us.load(std::memory_order_relaxed) * 100 >=
+              cap * bless::total_time_us.load(std::memory_order_relaxed)) {
+        bless::wc_cap_denied.fetch_add(1, std::memory_order_relaxed);
+      } else {
       tl_wc_riding = true;
       tl_gt_ride = true;
       bless::wc_pass_count.fetch_add(1, std::memory_order_relaxed);
       if (gm) bless_gate_block_record(gate_t0);
+      if (bless::gate_ev) {
+        const int64_t ev_t1 = now_us();
+        fprintf(bless::gate_ev, "R|%d|%lld|%lld|wc\n", getpid(),
+                (long long)ev_t1, (long long)(ev_t1 - ev_t0));
+        fflush(bless::gate_ev);
+      }
       return;
+      }
     }
     if (waited < 50) {
       ++waited;
@@ -605,11 +638,23 @@ static inline void time_credit_gate() {
     }
     if (bless::time_unlimited.load(std::memory_order_relaxed)) {
       if (gm) bless_gate_block_record(gate_t0);   // 무제한 전환도 1회로 센다
+      if (bless::gate_ev) {
+        const int64_t ev_t1 = now_us();
+        fprintf(bless::gate_ev, "R|%d|%lld|%lld|unlim\n", getpid(),
+                (long long)ev_t1, (long long)(ev_t1 - ev_t0));
+        fflush(bless::gate_ev);
+      }
       return;
     }
     credit = bless::time_credit_us.load(std::memory_order_acquire);
   }
   if (gm) bless_gate_block_record(gate_t0);
+  if (bless::gate_ev) {
+    const int64_t ev_t1 = now_us();
+    fprintf(bless::gate_ev, "R|%d|%lld|%lld|credit\n", getpid(),
+        (long long)ev_t1, (long long)(ev_t1 - ev_t0));
+    fflush(bless::gate_ev);
+  }
 }
 
 // ---- 샘플링 기반 측정 (백업용) ----
@@ -1009,6 +1054,24 @@ static void ensure_init() {
       fprintf(stderr, "[libbless] time_wc=on (편승 분리 회계 — 내부 시험 시제)\n");
     }
   }
+  // [내부 시험] 편승 비중 상한 opt-in — 미지정 0 = 원형(무제한).
+  if (const char* cv = getenv("BLESS_TIME_WC_CAP_PCT")) {
+    long v = atol(cv);
+    if (v > 0 && v <= 100) {
+      bless::wc_cap_pct.store(v, std::memory_order_relaxed);
+      fprintf(stderr, "[libbless] time_wc_cap=%ld%% (편승 비중 상한 — 내부 시험)\n", v);
+    }
+  }
+  // [내부 시험 3-B] 게이트 이벤트 로그 opt-in — 기본 꺼짐 = 기존 동작 불변.
+  if (const char* ev = getenv("BLESS_GATE_EVLOG")) {
+    if (ev[0]) {
+      bless::gate_ev = fopen(ev, "a");
+      if (bless::gate_ev)
+        fprintf(stderr, "[libbless] gate_evlog=%s (차단/해제 이벤트 — 내부 시험 3-B)\n", ev);
+      else
+        fprintf(stderr, "[libbless] gate_evlog 열기 실패: %s\n", ev);
+    }
+  }
 
   // [내부 시험] 변형 env(BLESS_CHARGE · BLESS_WC_SIGNAL · BLESS_WC_DIR · BLESS_GT_TICK_US · BLESS_GT_TRACE). 없으면 정본 동작
   gt::init_env();
@@ -1181,10 +1244,13 @@ static void start_control_server(const std::string& path) {
         bless::peer_idle_at_us.store(now_us(), std::memory_order_relaxed);
       }
       else if (!strncmp(buf,"wc_stats",8)) {
-        fprintf(stderr, "[libbless] wc: on=%d pass=%lld extra_us=%lld\n",
+        fprintf(stderr, "[libbless] wc: on=%d pass=%lld extra_us=%lld cap=%lld%% denied=%lld total_us=%lld\n",
                 (int)bless::wc_on.load(),
                 (long long)bless::wc_pass_count.load(),
-                (long long)bless::wc_extra_us.load());
+                (long long)bless::wc_extra_us.load(),
+                (long long)bless::wc_cap_pct.load(),
+                (long long)bless::wc_cap_denied.load(),
+                (long long)bless::total_time_us.load());
       }
 
       // -------- 컨텍스트 스위칭 통계 ----------
