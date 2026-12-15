@@ -364,6 +364,10 @@ static inline int64_t now_us() {
   return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+// [내부 시험 · 내부 시험] 선택 기능(env 로 켬, 기본 꺼짐) — 실제 GPU 시간 청구 · 실제 GPU 상태 기준 WC · 용량 시간 청구 · 적립 상한.
+//   env 가 없으면 기존 동작 그대로다(gpu_time.hpp 머리말).
+#include "gpu_time.hpp"
+
 // 스레드 로컬 시간 버짓
 static thread_local int64_t tl_time_budget_us = 0;
 
@@ -389,6 +393,15 @@ static inline void time_batch_end_and_charge() {
 
   int64_t elapsed_us = now_us() - tl_batch_start_us;
   int kernel_count = tl_batch_kernel_count;
+
+  // [내부 시험] BLESS_CHARGE=gpu: 벽시계 창은 비교용 값으로만 남기고 차감 · total 은 하지 않는다(청구는 gt::drain_locked)
+  if (gt::charge_gpu) {
+    gt::wall_cmp_us.fetch_add(elapsed_us, std::memory_order_relaxed);
+    tl_wc_riding = false;
+    tl_batch_kernel_count = 0;
+    tl_batch_start_us = 0;
+    return;
+  }
 
   // [내부 시험] 편승 배치 — 계약 회계(total)에 넣지 않고 크레딧도 차감하지 않는다.
   //   NPU 의 charged/charged_extra 분리 규칙(내부 시험) 그대로: 편승분은 이행 판정 밖.
@@ -531,6 +544,7 @@ static inline void bless_gate_block_record(int64_t t0) {
 }
 
 static inline void time_credit_gate() {
+  tl_gt_ride = false;   // [내부 시험] 이번 발사가 WC 통과인가
   if (__builtin_expect(bless::boost_mode.load(std::memory_order_relaxed), 0)) return;
   if (__builtin_expect(bless::time_unlimited.load(std::memory_order_relaxed), 1)) return;
   int64_t credit = bless::time_credit_us.load(std::memory_order_relaxed);
@@ -557,6 +571,9 @@ static inline void time_credit_gate() {
   // [내부 시험 D-2] 게이트 전환 진입 — 여기부터 재개까지가 1회 전환.
   const bool gm = bless::gate_metrics_on.load(std::memory_order_relaxed);
   const int64_t gate_t0 = gm ? now_us() : 0;
+  const int64_t gt_t0 = gt::stats_on ? now_us() : 0;   // [내부 시험] 게이트 대기 시간
+  struct GtWait { int64_t t0; ~GtWait() { if (t0) { gt::gate_wait_us.fetch_add(now_us() - t0, std::memory_order_relaxed);
+                                                    gt::gate_blocks.fetch_add(1, std::memory_order_relaxed); } } } gt_w{gt_t0};
   int waited = 0;
   // [내부 시험] 급함은 **한도 안으로 갚아지는 즉시** 재개한다(보통은 종전대로 0 초과).
   //   충전이 한도 경계를 밀어 올린 만큼만 나가므로 무한 대출이 되지 않는다 —
@@ -569,9 +586,11 @@ static inline void time_credit_gate() {
     // [내부 시험] WC 통과 — peer 가 유휴(신선한 신호)면 막지 않고 편승으로 지나간다.
     //   peer 가 재개하면 feeder 가 다음 틱에 0 을 보내 편승이 끊긴다(연속 남용 없음).
     if (bless::wc_on.load(std::memory_order_relaxed) &&
-        bless::peer_idle.load(std::memory_order_relaxed) &&
-        (now_us() - bless::peer_idle_at_us.load(std::memory_order_relaxed)) < 20000 /*2틱*/) {
+        (gt::sig_event ? gt::peers_all_idle()     // [내부 시험] 실제 GPU 상태(공유 칸) — 다른 작업 모두 끝나지 않은 일 없음
+                       : (bless::peer_idle.load(std::memory_order_relaxed) &&
+                          (now_us() - bless::peer_idle_at_us.load(std::memory_order_relaxed)) < 20000 /*2틱*/))) {
       tl_wc_riding = true;
+      tl_gt_ride = true;
       bless::wc_pass_count.fetch_add(1, std::memory_order_relaxed);
       if (gm) bless_gate_block_record(gate_t0);
       return;
@@ -991,6 +1010,9 @@ static void ensure_init() {
     }
   }
 
+  // [내부 시험] 변형 env(BLESS_CHARGE · BLESS_WC_SIGNAL · BLESS_WC_DIR · BLESS_GT_TICK_US · BLESS_GT_TRACE). 없으면 정본 동작
+  gt::init_env();
+
   // [내부 시험 D-2] 게이트 전환 계측 opt-in. 기본 꺼짐 = 기존 동작 불변.
   if (const char* gmv = getenv("BLESS_GATE_METRICS")) {
     if (gmv[0] == '1') {
@@ -1124,6 +1146,7 @@ static void start_control_server(const std::string& path) {
       else if (!strncmp(buf,"time_add ",9)) {
         int64_t add = atoll(buf+9);
         bless::time_credit_us.fetch_add(add, std::memory_order_acq_rel);
+        gt::cap_credit();   // [내부 시험] 적립 상한(BLESS_CREDIT_CAP_US, 기본 0 = 상한 없음 → 아무것도 안 함)
       }
       // 통계 조회
       else if (!strncmp(buf,"time_stats",10)) {
@@ -1142,6 +1165,13 @@ static void start_control_server(const std::string& path) {
                   (long long)bless::kernel_seq.load());
           fflush(bless::stats_log);
         }
+        if (gt::stats_on) {                                   // [내부 시험] 변형 통계 줄(별도 이름)
+          if (bless::stats_log) gt::stats_line(bless::stats_log);
+        }
+      }
+      // [내부 시험] 판정 때 읽은 상대 칸 나이 표본을 비운다(측정 구간 시작에 보낸다 — ctlcheck 의 time_stats 2 s 와 무관하게)
+      else if (!strncmp(buf,"gt_age_reset",12)) {
+        gt::stats_reset_ages();
       }
 
       // [내부 시험] WC peer 유휴 신호 수신 + 통계
@@ -1520,7 +1550,10 @@ extern "C" cudaError_t cudaLaunchKernel(const void *hostFunc,
   }
 
   ScopedCtxGuard s; // route만 고려 (boost는 경로에 영향 X)
+  const bool gtc = gt::charge_gpu && mode == 1;       // [내부 시험] 무장된 뒤에만 잰다(정본도 무장 전은 청구 없음)
+  if (gtc) gt::pre_launch((CUstream)stream, tl_gt_ride ? 1 : 0);
   cudaError_t result = real_cudaLaunchKernel(hostFunc, gridDim, blockDim, args, sharedMem, stream);
+  if (gtc) gt::post_launch((CUstream)stream);
 
   // 커널 완료 후 큐 길이 감소
   priority_queue_done();
@@ -1581,9 +1614,12 @@ extern "C" CUresult cuLaunchKernel(CUfunction f,
   }
 
   ScopedCtxGuard s;
+  const bool gtc = gt::charge_gpu && mode == 1;       // [내부 시험]
+  if (gtc) gt::pre_launch(hStream, tl_gt_ride ? 1 : 0);
   CUresult result = real_cuLaunchKernel(f, gridX, gridY, gridZ,
                              blockX, blockY, blockZ,
                              sharedMemBytes, hStream, kernelParams, extra);
+  if (gtc) gt::post_launch(hStream);
 
   // 커널 완료 후 큐 길이 감소
   priority_queue_done();
@@ -1647,10 +1683,26 @@ extern "C" cudaError_t cudaMallocManaged(void **p, size_t n, unsigned int f){
   return ret;
 }
 extern "C" cudaError_t cudaMemcpy(void *d,const void *s,size_t c,cudaMemcpyKind k){
-  ensure_init(); return real_cudaMemcpy(d,s,c,k);
+  ensure_init();
+  if (gt::src == gt::SRC_EVENT && bless::credit_mode.load(std::memory_order_relaxed) == 1) {   // [내부 시험] 복사는 따로 잰다(CUPTI 모드는 MEMCPY 기록)
+    CUevent cs = nullptr, ce = nullptr;
+    gt::pre_copy((CUstream)0, &cs, &ce);
+    cudaError_t r = real_cudaMemcpy(d,s,c,k);
+    gt::post_copy((CUstream)0, cs, ce);
+    return r;
+  }
+  return real_cudaMemcpy(d,s,c,k);
 }
 extern "C" cudaError_t cudaMemcpyAsync(void *d,const void *s,size_t c,cudaMemcpyKind k,cudaStream_t st){
-  ensure_init(); return real_cudaMemcpyAsync(d,s,c,k,st);
+  ensure_init();
+  if (gt::src == gt::SRC_EVENT && bless::credit_mode.load(std::memory_order_relaxed) == 1) {   // [내부 시험]
+    CUevent cs = nullptr, ce = nullptr;
+    gt::pre_copy((CUstream)st, &cs, &ce);
+    cudaError_t r = real_cudaMemcpyAsync(d,s,c,k,st);
+    gt::post_copy((CUstream)st, cs, ce);
+    return r;
+  }
+  return real_cudaMemcpyAsync(d,s,c,k,st);
 }
 extern "C" cudaError_t cudaStreamCreate(cudaStream_t *st){
   ensure_init(); attach_runtime_if_needed();
@@ -1661,11 +1713,21 @@ extern "C" cudaError_t cudaStreamDestroy(cudaStream_t st){
   return real_cudaStreamDestroy(st);
 }
 extern "C" cudaError_t cudaGraphLaunch(cudaGraphExec_t g, cudaStream_t st){
-  ensure_init(); return real_cudaGraphLaunch(g, st);
+  ensure_init();
+  if (gt::charge_gpu && bless::credit_mode.load(std::memory_order_relaxed) == 1) {   // [내부 시험] 게이트 없음(정본과 같음), 시간만 잰다
+    gt::pre_launch((CUstream)st, 0);
+    cudaError_t r = real_cudaGraphLaunch(g, st);
+    gt::post_launch((CUstream)st);
+    return r;
+  }
+  return real_cudaGraphLaunch(g, st);
 }
 extern "C" cudaError_t cudaDeviceSynchronize(){
   ensure_init(); attach_runtime_if_needed();
+  const bool gtc = gt::charge_gpu && bless::credit_mode.load(std::memory_order_relaxed) == 1;   // [내부 시험]
+  if (gtc) gt::before_sync((CUstream)0, true);
   cudaError_t ret = real_cudaDeviceSynchronize();
+  if (gtc) gt::after_sync((CUstream)0, true);
 
   // 시간 모드에서 동기화 시점에 실제 시간 측정 및 크레딧 차감
   if (bless::credit_mode.load(std::memory_order_relaxed) == 1) {
@@ -1676,7 +1738,10 @@ extern "C" cudaError_t cudaDeviceSynchronize(){
 }
 extern "C" cudaError_t cudaStreamSynchronize(cudaStream_t st){
   ensure_init(); attach_runtime_if_needed();
+  const bool gtc = gt::charge_gpu && bless::credit_mode.load(std::memory_order_relaxed) == 1;   // [내부 시험]
+  if (gtc) gt::before_sync((CUstream)st, false);
   cudaError_t ret = real_cudaStreamSynchronize(st);
+  if (gtc) gt::after_sync((CUstream)st, false);
 
   // 시간 모드에서 동기화 시점에 실제 시간 측정 및 크레딧 차감
   if (bless::credit_mode.load(std::memory_order_relaxed) == 1) {
