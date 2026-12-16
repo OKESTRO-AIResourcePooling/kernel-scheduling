@@ -1,12 +1,12 @@
 // cuda_hooks.cpp
 // LD_PRELOAD 진입점 — cuLaunchKernel (Driver API) 및 메모리 API 후킹
 //
-// 설계 근거 (DD-11, DD-12, DD-21):
+// 설계 근거:
 //   - cuLaunchKernel (Driver API) 후킹 → cuDNN/cuBLAS 포함 캡처율 100%
 //   - hook 내 CPU blocking = 커널 제출 전 대기 → 실제 GPU 실행 제어
 //   - CUDA 11.3+ cuFuncGetName()으로 커널 이름 획득 (CUPTI 불필요)
 //   - 멀티프로세스 조율: shm atomic + CPU-side spin (CUDA Event 불필요)
-//   - cuBLAS 우회 해결: dlsym 후킹 (DD-21) → dlopen+dlsym 경로도 인터셉트
+//   - cuBLAS 우회 해결: dlsym 후킹 → dlopen+dlsym 경로도 인터셉트
 
 #include <dlfcn.h>
 #include <cuda.h>
@@ -33,7 +33,7 @@ extern "C" CUresult cuLaunchKernelEx(
 extern "C" CUresult cuGetProcAddress_v2(
     const char*, void**, int, cuuint64_t, CUdriverProcAddressQueryResult*);
 
-// ── dlsym + cuGetProcAddress 후킹 — cuBLAS/cuDNN 우회 차단 (DD-21) ────────────
+// ── dlsym + cuGetProcAddress 후킹 — cuBLAS/cuDNN 우회 차단 ────────────
 //
 // cuBLAS/cublasLt의 실제 경로:
 //   1) dlopen("libcuda.so.1") + dlsym(handle, "cuGetProcAddress_v2")
@@ -97,7 +97,7 @@ static cudaError_t (*real_cudaFree)(void*)                = nullptr;
 
 // lazy 초기화 헬퍼 매크로: 함수 포인터가 NULL이면 real_dlsym(RTLD_NEXT)으로 해결.
 // dlsym(RTLD_NEXT)를 쓰면 우리 dlsym hook을 경유하지만 RTLD_NEXT는 통과하므로
-// 결과는 동일하다. real_dlsym이 null일 경우 대비해 두 경로 모두 지원.
+// 결과는 동일함. real_dlsym이 null일 경우에 대비해 두 경로 모두 지원.
 #define LAZY_RESOLVE(ptr, sym) \
     do { if (!(ptr)) { \
         if (real_dlsym) \
@@ -275,10 +275,10 @@ CUresult cuLaunchKernelEx(
 }
 
 // ── cuGetProcAddress_v2 후킹 — cublasLt의 두 번째 우회 경로 차단 ────────────────
-// cublasLt가 dlsym(cuda_handle, "cuGetProcAddress_v2")로 함수 포인터를 얻은 뒤
-// cuGetProcAddress_v2("cuLaunchKernel", &fn, ...) 를 호출하는 경로를 차단한다.
-// 실제 cuGetProcAddress_v2를 먼저 호출해 기존 동작을 보존하되,
-// cuLaunchKernel/Ex 결과만 우리 hook으로 교체한다.
+// cublasLt 가 dlsym(cuda_handle, "cuGetProcAddress_v2") 로 함수 포인터를 얻은 뒤
+// cuGetProcAddress_v2("cuLaunchKernel", &fn, ...) 를 호출하는 경로를 차단함
+//   - 실제 cuGetProcAddress_v2 를 먼저 호출해 기존 동작을 보존함
+//   - cuLaunchKernel/Ex 결과만 hook 으로 교체함
 static CUresult (*real_cuGetProcAddress_v2)(
     const char*, void**, int, cuuint64_t, CUdriverProcAddressQueryResult*) = nullptr;
 
@@ -301,10 +301,9 @@ CUresult cuGetProcAddress_v2(
         else if (strncmp(symbol, "cuLaunchKernelEx", 16) == 0 &&
                  (symbol[16] == '\0' || strcmp(symbol + 16, "_ptsz") == 0))
             *pfn = (void*)cuLaunchKernelEx;
-        // cuGetProcAddress 자체도 우리 wrapper로 교체.
-        // cublasLt는 cuGetProcAddress_v2("cuGetProcAddress", ...) 로 실제 포인터를
-        // 얻은 뒤 이를 사용해 cuLaunchKernel 등을 재조회한다.
-        // 우리 wrapper를 돌려줌으로써 모든 후속 API 조회도 인터셉트.
+        // cuGetProcAddress 자체도 wrapper 로 교체함
+        //   cublasLt 는 cuGetProcAddress_v2("cuGetProcAddress", ...) 로 얻은 포인터로 cuLaunchKernel 등을 재조회하므로,
+        //   wrapper 를 반환해 이후 API 조회도 모두 인터셉트함
         else if (strcmp(symbol, "cuGetProcAddress") == 0 ||
                  strcmp(symbol, "cuGetProcAddress_v2") == 0)
             *pfn = (void*)cuGetProcAddress_v2;

@@ -21,7 +21,7 @@ struct BlessContextManager {
     std::thread ctrl_thread;
     std::atomic<bool> running{false};
 
-    // ✅ 아래 둘을 *멤버*로 선언 (init()에서 다시 선언하지 말 것!)
+    // 아래 두 항목은 멤버로 선언함 (init()에서 재선언 금지)
     std::atomic<bool> ready{false};
     int ctrl_fd = -1;
 

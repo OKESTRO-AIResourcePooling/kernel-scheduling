@@ -1,5 +1,5 @@
 // virtual_mem.cpp
-// 테넌트별 가상 메모리 quota 추적 (DD-03)
+// 테넌트별 가상 메모리 quota 추적
 //
 // 동작:
 //   cudaMalloc/cuMemAlloc 후킹 → vmem_track_alloc()으로 사용량 누적

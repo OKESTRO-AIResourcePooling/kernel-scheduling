@@ -88,9 +88,8 @@ void kraken_shm_open(const char* group_id) {
     strncpy(shm->alloc[idx].tenant_id, g_kraken.tenant_id,
             sizeof(shm->alloc[idx].tenant_id) - 1);
 
-    // Device Plugin이 주입한 env에서 virtual_sm / virtual_mem_mb를 읽어
-    // 슬롯을 보완한다.  controller가 /register로 이미 채운 경우(virtual_sm > 0)
-    // 에는 덮어쓰지 않는다.
+    // Device Plugin 이 주입한 env 에서 virtual_sm / virtual_mem_mb 를 읽어 슬롯을 보완함
+    //   controller 가 /register 로 이미 채운 경우(virtual_sm > 0)에는 덮어쓰지 않음
     if (shm->alloc[idx].virtual_sm == 0) {
         const char* env_sm  = getenv(ENV_VIRTUAL_SM);
         const char* env_mem = getenv(ENV_VIRTUAL_MEM_MB);

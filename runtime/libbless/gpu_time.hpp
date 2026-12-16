@@ -1,26 +1,27 @@
-// libbless 선택 기능(기본 꺼짐) — 실제 GPU 시간 청구 · 실제 GPU 상태 기준 WC · 용량 시간 청구 · 적립 상한
+// libbless 선택 기능 (기본 꺼짐) — 실제 GPU 시간 청구 · GPU 상태 기준 WC · 용량 시간 청구 · 적립 상한
 //
-//   env (기본값 = 원본과 같은 동작)
-//     BLESS_CHARGE     wall(기본) | gpu | gpu_event
-//                      gpu       : 커널이 GPU 에서 실제로 돈 시간만 뺀다 — CUPTI 활동 기록(커널마다 GPU 시작 · 끝)으로 잰다
-//                      gpu_event : (1-3 에서 버린 방법, 비교용) 스트림별 바쁜 구간을 CUDA 이벤트로 잰다
-//     BLESS_CUPTI_LIB  gpu 모드에서 dlopen 할 libcupti 경로(기본 libcupti.so.12)
-//     BLESS_CUPTI_HES  1 이면 커널 타임스탬프를 하드웨어 이벤트(HES, Blackwell 전용)로 받는다(cuptiActivityEnableHWTrace)
-//     BLESS_WC_SIGNAL  feedlog(기본) | event — event: 같은 GPU 다른 작업의 "끝나지 않은 일" 여부(공유 칸)로 WC 판정
-//     BLESS_WC_DIR     공유 칸 폴더(event 신호용). 칸 = <폴더>/<BLESS_TENANT>.slot
-//     BLESS_GT_TICK_US 상태 갱신 · 완료 조회 주기(기본 10000 = feeder 충전 주기 TICK_S, controller/feeder/feeder.py:21)
-//     BLESS_GT_TRACE   (시험용) 발사마다 "seq ride cpu_us" 를 적을 파일
+//   환경 변수 (지정하지 않으면 기본 동작과 같음)
+//     BLESS_CHARGE     wall(기본) | gpu | gpu_cap | gpu_event
+//                      gpu       : 커널이 GPU 에서 실제로 실행된 시간만 청구 — CUPTI 활동 기록(커널별 GPU 시작 · 끝)으로 측정
+//                      gpu_cap   : gpu 청구값 × SM 비율(CUDA_MPS_ACTIVE_THREAD_PERCENTAGE/100) — 용량 시간
+//                      gpu_event : 비교용 — 스트림별 실행 구간을 CUDA 이벤트로 측정
+//     BLESS_CUPTI_LIB  gpu 모드에서 dlopen 할 libcupti 경로 (기본 libcupti.so.12)
+//     BLESS_CUPTI_HES  1 이면 커널 타임스탬프를 하드웨어 이벤트(HES, Blackwell 전용)로 받음 (cuptiActivityEnableHWTrace)
+//     BLESS_WC_SIGNAL  feedlog(기본) | event — event: 같은 GPU 다른 작업의 미완료 작업 여부(공유 칸)로 WC 판정
+//     BLESS_WC_DIR     공유 칸 디렉터리 (event 신호용). 칸 = <디렉터리>/<BLESS_TENANT>.slot
+//     BLESS_GT_TICK_US 상태 갱신 · 완료 조회 주기 (기본 10000 = feeder 충전 주기 TICK_S)
+//     BLESS_CREDIT_CAP_US 크레딧 적립 상한 (0 = 상한 없음)
+//     BLESS_GT_TRACE   (진단용) 발사마다 "seq ride cpu_us" 를 기록할 파일
 //
-//   GPU 시간 재는 법 (스트림별 바쁜 구간)
-//     · 발사 때 그 스트림에 열린 구간이 없으면 발사 앞에 시작 이벤트를 기록하고 구간을 연다
-//     · 열린 구간이 있고 스트림이 비어 있으면(cuStreamQuery 완료) 그 구간을 닫고(끝 = 마지막 끝 이벤트) 새로 연다
-//     · 발사 뒤에는 그 스트림의 "마지막 끝" 이벤트를 다시 기록한다(같은 이벤트를 덮어 기록 — 발사마다 새 이벤트를 만들지 않음)
-//     · 계약분(크레딧 통과)과 초과 사용(WC 통과)이 한 구간에 섞이지 않게, 모드가 바뀌는 발사에서 구간을 끊는다
-//     · 복사(memcpy)는 앞 구간을 끊고 따로 잰다(청구하지 않음)
-//     · 닫힌 구간은 끝 이벤트가 완료되면 시작→끝 시간을 청구한다. 여러 스트림이 겹친 시간은 기준 이벤트 대비 위치로 한 번만 센다
-//     · 닫는 때: 다음 발사 때 스트림이 비어 있을 때 · 동기화 함수가 돌아왔을 때 · 주기 조회에서 마지막 끝 이벤트가 완료됐을 때
-//   이벤트 함수(cuEventRecord · cuEventQuery · cuEventElapsedTime · cuStreamQuery)는 libbless 가 후킹하지 않는 드라이버 함수다.
-//   이벤트 풀 크기는 필요할 때 만들어 재사용한다(구현 크기, 동작 영향 없음).
+//   GPU 시간 측정 방식 (스트림별 실행 구간)
+//     · 발사 시 해당 스트림에 열린 구간이 없으면 발사 앞에 시작 이벤트를 기록하고 구간을 엶
+//     · 열린 구간이 있고 스트림이 비어 있으면(cuStreamQuery 완료) 구간을 닫고(끝 = 마지막 끝 이벤트) 새로 엶
+//     · 발사 뒤에는 해당 스트림의 마지막 끝 이벤트를 다시 기록함 (같은 이벤트를 재사용)
+//     · 계약분(크레딧 통과)과 초과 사용(WC 통과)이 한 구간에 섞이지 않도록 모드가 바뀌는 발사에서 구간을 나눔
+//     · 복사(memcpy)는 앞 구간을 끊고 별도로 측정함 (청구하지 않음)
+//     · 닫힌 구간은 끝 이벤트 완료 후 시작 → 끝 시간을 청구함. 여러 스트림이 겹친 시간은 한 번만 계산함
+//     · 구간을 닫는 시점: 다음 발사 시 스트림이 비어 있을 때 · 동기화 함수 반환 시 · 주기 조회에서 끝 이벤트 완료 시
+//   사용하는 이벤트 함수(cuEventRecord · cuEventQuery · cuEventElapsedTime · cuStreamQuery)는 libbless 가 후킹하지 않는 드라이버 함수임
 #pragma once
 #include <cupti.h>
 #include <cupti_driver_cbid.h>
@@ -39,7 +40,7 @@ namespace gt {
   static int src = SRC_WALL;
   static bool charge_gpu = false;      // BLESS_CHARGE=gpu | gpu_event
   static bool sig_event  = false;      // BLESS_WC_SIGNAL=event
-  static bool stats_on   = false;      // BLESS_CHARGE 또는 BLESS_WC_SIGNAL 를 명시했으면 선택 기능 통계를 낸다
+  static bool stats_on   = false;      // BLESS_CHARGE 또는 BLESS_WC_SIGNAL 지정 시 선택 기능 통계 출력
   static int64_t tick_us = 10000;
   static std::string wc_dir;
 
@@ -47,7 +48,7 @@ namespace gt {
   static std::atomic<int64_t> charged_us{0};    // 계약분 GPU 시간(크레딧 차감분)
   static std::atomic<int64_t> extra_us{0};      // 초과 사용(WC 통과분) GPU 시간
   static std::atomic<int64_t> gpu_us{0};        // 실제 GPU 시간 합(= charged + extra, 미무장 구간 제외)
-  static std::atomic<int64_t> wall_cmp_us{0};   // 비교용 원본 방식(첫 발사→동기화 벽시계) — 차감하지 않음
+  static std::atomic<int64_t> wall_cmp_us{0};   // 비교용 기본 방식 값(첫 발사 → 동기화 벽시계) — 차감하지 않음
   static std::atomic<int64_t> copy_us{0};       // 복사 시간(청구 안 함)
   static std::atomic<int64_t> overlap_us{0};    // 여러 스트림 겹침으로 빼낸 시간
   static std::atomic<int64_t> gate_wait_us{0};  // 게이트에서 기다린 시간
@@ -61,17 +62,17 @@ namespace gt {
   static int hes_rc = -2;                        // BLESS_CUPTI_HES 결과(-2 = 요청 안 함, 0 = 켜짐, 그 밖 = CUPTI rc)
   // CUPTI 경로
   static std::atomic<int64_t> cupti_kernels{0}, cupti_buffers{0}, cupti_dropped{0}, ext_hit{0}, ext_miss{0};
-  // WC 인데 커널 기록에 외부 상관 ID 가 하나도 붙지 않으면(앱 CUDA 런타임 12.8 ↔ CUPTI 12.9 에서 ext_hit=0)
-  //   초과 사용을 가를 수 없다 → 경고 · 통계(ext_broken=1)를 남기고 WC 통과를 끈다(K3 와 같은 동작 — 계약 몫 보호 쪽)
-  //   판정(새 상수 없음): 첫 외부 ID 를 건 시각(first_push_ns, CUPTI 시계) 뒤에 시작한 커널이 끝난 지 갱신 주기 × 3(끊긴 칸과 같은 규칙,
-  //   그 사이 주기 flush 가 두 번 돈다)이 지났는데 짝이 하나도 안 맞았으면 실패로 본다
+  // WC 사용 중 커널 기록에 외부 상관 ID 가 하나도 붙지 않으면 (예: 앱 CUDA 런타임과 CUPTI 버전 불일치)
+  //   초과 사용을 구분할 수 없으므로 경고 · 통계(ext_broken=1)를 남기고 WC 통과를 끔 (계약 몫 보호)
+  //   판정: 첫 외부 ID 설정 시각(first_push_ns, CUPTI 시계) 이후 시작한 커널이 끝나고 갱신 주기 × 3 이 지나도
+  //   짝이 하나도 맞지 않으면 실패로 판단
   static std::atomic<int> ext_broken{0};
   static std::atomic<uint64_t> first_push_ns{0};
   static uint64_t first_after_end_ns = 0;            // 첫 외부 ID 뒤에 시작한 첫 커널의 끝(ns)
-  // 짝 맞추기는 도착 순서와 무관하게 한다(PyTorch 에서는 커널 기록이 외부 상관 기록보다 먼저 와 ext_hit=0 이었다)
-  //   커널이 먼저 오면 계약분으로 청구해 두고 칸에 남긴다 → 외부 기록이 WC(초과)로 오면 그만큼 계약분에서 초과 사용으로 옮긴다(크레딧 환급)
+  // 짝 맞추기는 도착 순서와 무관함 (프레임워크에 따라 커널 기록이 외부 상관 기록보다 먼저 도착함)
+  //   커널이 먼저 오면 계약분으로 청구해 두고, 외부 기록이 WC(초과)로 오면 해당 시간을 초과 사용으로 옮김 (크레딧 환급)
   static std::atomic<int64_t> ext_records{0}, ext_late{0}, ext_moved_us{0};
-  static std::mutex buf_mu;                           // buf_done 은 CUPTI 스레드 · flush 스레드에서 겹쳐 불릴 수 있다
+  static std::mutex buf_mu;                           // buf_done 은 CUPTI 스레드 · flush 스레드에서 동시에 호출될 수 있음
   static std::atomic<int64_t> lag_sum_us{0}, lag_n{0}, lag_max_us{0};   // 커널 끝 → 청구까지 걸린 시간
   static uint64_t covered_ns = 0;                                       // 여러 스트림 겹침: 이미 센 끝(ns)
   struct ExtSlot { uint32_t cid; uint8_t mode; uint8_t has_ext; uint8_t has_k; int64_t us_k; };
@@ -79,7 +80,7 @@ namespace gt {
 
   struct Slot {                                  // 공유 칸(작업마다 하나, 64 B)
     std::atomic<int64_t> updated_us;             // 마지막 갱신(steady_clock = CLOCK_MONOTONIC, 같은 커널이라 프로세스 사이 비교 가능)
-    std::atomic<int32_t> busy;                   // 1 = GPU 에 끝나지 않은 일이 있다
+    std::atomic<int32_t> busy;                   // 1 = GPU 에 미완료 작업 있음
     int32_t pid;
     std::atomic<int64_t> gpu_us;                 // 누적 GPU 시간
     std::atomic<int64_t> seq;                    // 갱신 횟수
@@ -108,7 +109,7 @@ namespace gt {
   static std::mutex peers_mu;
   static std::vector<Peer> peers;
   static std::mutex age_mu;
-  static std::vector<int64_t> ages;              // 판정 때 읽은 상대 칸 나이(µs) — time_stats 때 중앙값 · 최대를 내고 비운다
+  static std::vector<int64_t> ages;              // 판정 시 읽은 상대 칸 나이(µs) — time_stats 시 중앙값 · 최대 출력 후 초기화
 
   static void warn(const char* what, int rc) {
     if (errors.fetch_add(1) < 5) fprintf(stderr, "[libbless][gt][경고] %s rc=%d\n", what, rc);
@@ -126,17 +127,17 @@ namespace gt {
   static f_flush_t c_flush = nullptr; static f_next_t c_next = nullptr; static f_push_t c_push = nullptr;
   static f_pop_t c_pop = nullptr; static f_ts_t c_ts = nullptr; static f_drop_t c_drop = nullptr;
   static thread_local int tl_ext = -1;           // 이 스레드에 지금 걸어 둔 외부 상관 ID(모드+1)
-  static const size_t CUPTI_BUF = 64 * 1024;     // 구현 크기(동작 영향 없음 — 주기 flush 가 덜 찬 버퍼도 돌려준다)
+  static const size_t CUPTI_BUF = 64 * 1024;     // 버퍼 크기 (주기 flush 가 덜 찬 버퍼도 반환하므로 동작에 영향 없음)
 
   // 용량 시간 청구(BLESS_CHARGE=gpu_cap): 청구 = 실제 GPU 시간 × 이 프로세스의 SM 비율(CUDA_MPS_ACTIVE_THREAD_PERCENTAGE/100).
-  //   공간 상한(SM pct)과 시간 몫이 곱으로 걸려 작은 몫이 최소선 아래로 가던 것(P4)을 푼다. pct 100 이면 실제 GPU 시간과 같다.
-  //   gpu_us 는 실제 GPU 시간 그대로, charged · extra(계약분 · 초과 사용)는 용량 시간. 구분 방식은 2445a2a 그대로.
-  //   기본(env 없음): cap_scale = 1.0 이고 아래 cap_of() 는 값을 그대로 돌려준다 → 2445a2a 와 같은 동작.
+  //   공간 상한(SM pct)과 시간 몫이 곱으로 겹쳐 작은 몫이 과도하게 줄어드는 문제를 완화함. pct 100 이면 실제 GPU 시간과 같음
+  //   gpu_us 는 실제 GPU 시간, charged · extra(계약분 · 초과 사용)는 용량 시간
+  //   기본(env 없음): cap_scale = 1.0, cap_of() 는 값을 그대로 반환함
   static double cap_scale = 1.0;
   static int cap_pct = 100;
   static inline int64_t cap_of(int64_t us) { return cap_scale == 1.0 ? us : (int64_t)((double)us * cap_scale + 0.5); }
-  // 적립 상한(BLESS_CREDIT_CAP_US): 크레딧이 늘어난 뒤(time_add · WC 환급) 상한을 넘으면 상한으로 자른다.
-  //   쉬는 동안 크레딧이 끝없이 쌓여 무거운 국면에서 몫의 1.42배를 쓰던 것을 막는다. 0 = 상한 없음(기본).
+  // 적립 상한(BLESS_CREDIT_CAP_US): 크레딧 증가(time_add · WC 환급) 후 상한을 넘으면 상한으로 제한함
+  //   유휴 구간에 크레딧이 계속 쌓여 바쁜 구간에서 몫을 초과 사용하는 것을 방지함. 0 = 상한 없음(기본)
   static int64_t credit_cap_us = 0;
   static std::atomic<int64_t> cap_clipped_us{0}, cap_clips{0};
   static inline void cap_credit() {
@@ -179,9 +180,9 @@ namespace gt {
         ext_records.fetch_add(1, std::memory_order_relaxed);
         ExtSlot& e = ext_ring[x->correlationId & ((1 << 20) - 1)];
         uint8_t md = (uint8_t)(x->externalId >= 2 ? 1 : 0);
-        if (e.cid == x->correlationId && e.has_k && !e.has_ext) {        // 커널이 먼저 왔다 — 이제 모드를 안다
+        if (e.cid == x->correlationId && e.has_k && !e.has_ext) {        // 커널 기록이 먼저 도착한 경우 — 이제 모드 확인 가능
           ext_late.fetch_add(1, std::memory_order_relaxed);
-          if (md == 1 && e.us_k > 0) {                                   // 계약분으로 청구해 둔 것을 초과 사용으로 옮긴다
+          if (md == 1 && e.us_k > 0) {                                   // 계약분으로 청구한 시간을 초과 사용으로 이동
             charged_us.fetch_sub(e.us_k, std::memory_order_relaxed);
             bless::total_time_us.fetch_sub(e.us_k, std::memory_order_relaxed);
             if (!bless::time_unlimited.load(std::memory_order_relaxed)) {
@@ -213,8 +214,8 @@ namespace gt {
         intervals.fetch_add(1, std::memory_order_relaxed);
         const int64_t kus = (int64_t)((ns + 500) / 1000);
         charge_us(kus, mode);
-        if (!hit) {                                                       // 외부 기록이 뒤에 오면 위에서 옮긴다(그래프처럼 한 ID 에 커널 여럿이면 합산)
-          if (e.cid == k->correlationId && e.has_k) e.us_k += cap_of(kus);   // 청구한 값(용량 시간)으로 남긴다
+        if (!hit) {                                                       // 외부 기록이 나중에 오면 위에서 이동 처리 (그래프처럼 한 ID 에 커널이 여럿이면 합산)
+          if (e.cid == k->correlationId && e.has_k) e.us_k += cap_of(kus);   // 청구한 값(용량 시간)으로 기록
           else { e.cid = k->correlationId; e.has_ext = 0; e.has_k = 1; e.mode = 0; e.us_k = cap_of(kus); }
         }
         if (now_ns > k->end) {
@@ -255,8 +256,8 @@ namespace gt {
     if (!reg || !en || !c_flush || !c_next || !c_push || !c_pop) { fprintf(stderr, "[libbless][gt][경고] libcupti 심볼 없음\n"); return false; }
     CUptiResult r = reg(buf_req, buf_done);
     if (r != CUPTI_SUCCESS) { fprintf(stderr, "[libbless][gt][경고] cuptiActivityRegisterCallbacks rc=%d (다른 CUPTI 구독자?)\n", (int)r); return false; }
-    // BLESS_CUPTI_HES=1: 커널 타임스탬프를 하드웨어 이벤트(HES, Blackwell 전용)로 — 소프트웨어 계측보다 싼지 1-5 에서 잰다.
-    //   못 켜면(CUPTI_ERROR_NOT_SUPPORTED 등) rc 를 통계에 남기고 소프트웨어 방식으로 간다(청구는 그대로 된다).
+    // BLESS_CUPTI_HES=1: 커널 타임스탬프를 하드웨어 이벤트(HES, Blackwell 전용)로 받음
+    //   켜지 못하면(CUPTI_ERROR_NOT_SUPPORTED 등) rc 를 통계에 남기고 소프트웨어 방식을 사용함 (청구는 정상 동작)
     if (const char* he = getenv("BLESS_CUPTI_HES")) if (he[0] == '1') {
       typedef CUptiResult (*f_hes_t)(uint8_t);
       auto hes = (f_hes_t)dlsym(h, "cuptiActivityEnableHWTrace");
@@ -265,9 +266,8 @@ namespace gt {
     }
     en(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL); en(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
     en(CUPTI_ACTIVITY_KIND_MEMCPY); en(CUPTI_ACTIVITY_KIND_MEMSET);
-    // WC 를 켠 프로세스만: 외부 상관 기록은 "API 활동 기록"이 생길 때만 그 앞에 붙는다(cupti_activity.h:7885-7888).
-    //   그래서 커널 발사 API 의 기록만 골라 켠다(cuptiActivityEnableDriverApi/RuntimeApi — 다른 API 는 기록하지 않는다).
-    //   커널 기록의 correlationId = 그 발사 API 기록의 correlationId → 앞에 붙은 외부 ID(모드+1)로 계약분/초과 사용을 가른다.
+    // WC 를 켠 프로세스만 해당: 외부 상관 기록은 API 활동 기록이 생길 때만 그 앞에 붙음 (cupti_activity.h 참고)
+    //   커널 기록의 correlationId = 발사 API 기록의 correlationId → 앞에 붙은 외부 ID(모드+1)로 계약분 / 초과 사용을 구분함
     if (bless::wc_on.load()) {
       typedef CUptiResult (*f_api_t)(CUpti_CallbackId, uint8_t);
       auto drv = (f_api_t)dlsym(h, "cuptiActivityEnableDriverApi");
@@ -283,9 +283,9 @@ namespace gt {
         CUPTI_RUNTIME_TRACE_CBID_cudaLaunchCooperativeKernelMultiDevice_v9000,
         CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_v10000, CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_ptsz_v10000};
       int ok = 0, bad = 0, off = 0;
-      // 발사 API 만 고르는 방법(cuptiActivityEnableDriverApi/RuntimeApi(cbid, 1)만 부름)은 PyTorch 프로세스에서 기록이 하나도 나오지 않았다
-      //   (out/stage3_extdiag.txt: ext_records=0, 합성 시험에서는 됐다). 그래서 문서의 다른 경로(cupti_activity.h:8069-8073)를 쓴다:
-      //   RUNTIME · DRIVER 를 통째로 켠 뒤 발사 API 가 아닌 것을 끈다. BLESS_GT_API=all(진단)이면 끄지 않는다.
+      // 발사 API 만 개별로 켜는 방식은 PyTorch 프로세스에서 기록이 생성되지 않으므로,
+      //   RUNTIME · DRIVER 기록을 모두 켠 뒤 발사 API 가 아닌 항목을 끄는 방식을 사용함 (cupti_activity.h 참고)
+      //   BLESS_GT_API=all(진단) 이면 끄지 않음
       ok += en(CUPTI_ACTIVITY_KIND_RUNTIME) == CUPTI_SUCCESS; ok += en(CUPTI_ACTIVITY_KIND_DRIVER) == CUPTI_SUCCESS; bad = 2 - ok;
       const char* apim = getenv("BLESS_GT_API");
       const bool all = apim && !strcmp(apim, "all");
@@ -302,7 +302,7 @@ namespace gt {
     }
     return true;
   }
-  static inline void ext_set(int mode) {          // 이 스레드의 이후 CUDA 호출(후킹 밖 커널 포함)에 모드를 붙인다
+  static inline void ext_set(int mode) {          // 이 스레드의 이후 CUDA 호출(후킹 밖 커널 포함)에 모드를 표시함
     if (!c_push) return;
     int want = mode + 1;
     if (tl_ext == want) return;
@@ -335,7 +335,7 @@ namespace gt {
     me->updated_us.store(now_us(), std::memory_order_release);
   }
 
-  // 닫힌 구간 처리(mu 잡은 채). 앞에서부터 끝 이벤트가 완료된 것만.
+  // 닫힌 구간 처리 (mu 보유 상태). 앞에서부터 끝 이벤트가 완료된 구간만 처리
   static void drain_locked() {
     while (!pending.empty()) {
       Interval& iv = pending.front();
@@ -362,7 +362,7 @@ namespace gt {
       gpu_us.fetch_add(us, std::memory_order_relaxed);
       if (iv.mode == 1) {
         extra_us.fetch_add(us, std::memory_order_relaxed);
-        bless::wc_extra_us.fetch_add(us, std::memory_order_relaxed);   // 원본 원형과 같은 이름으로도 센다
+        bless::wc_extra_us.fetch_add(us, std::memory_order_relaxed);   // 기본 WC 통계와 같은 이름으로도 집계
       } else {
         charged_us.fetch_add(us, std::memory_order_relaxed);
         bless::total_time_us.fetch_add(us, std::memory_order_relaxed);  // feeder 의 total= 은 계약분 청구
@@ -384,7 +384,7 @@ namespace gt {
     }
   }
 
-  // 열린 구간을 닫는다(끝 = 마지막 끝 이벤트). 새 마지막 끝 이벤트를 붙인다.
+  // 열린 구간을 닫음 (끝 = 마지막 끝 이벤트). 새 마지막 끝 이벤트를 붙임
   static void close_locked(CUstream st, StreamState& ss) {
     if (!ss.open) return;
     pending.push_back({ss.start, ss.last, ss.mode, st});
@@ -424,7 +424,7 @@ namespace gt {
     closedir(d);
   }
 
-  // event 신호: 다른 작업이 모두 "끝나지 않은 일 없음"인가. 갱신이 끊긴 칸(주기 × 3)은 비어 있는 것으로 본다.
+  // event 신호: 다른 작업에 미완료 작업이 하나도 없는지 판정. 갱신이 끊긴 칸(주기 × 3 초과)은 비어 있는 것으로 간주
   static std::atomic<int64_t> peer_stale_seen{0};   // 판정 때 끊긴 칸(갱신 주기 × 3 넘음)으로 본 횟수
   static bool peers_all_idle() {
     if (ext_broken.load(std::memory_order_relaxed)) return false;   // 모드 구분이 안 되면 WC 통과 없음(위 경고)
@@ -435,7 +435,7 @@ namespace gt {
       for (auto& p : peers) {
         int64_t age = now - p.p->updated_us.load(std::memory_order_acquire);
         if (age > 3 * tick_us) { peer_stale_seen.fetch_add(1, std::memory_order_relaxed); continue; }   // 끊긴 칸 = 비어 있음
-        if (age > maxage) maxage = age;           // 나이는 판정에 쓴(끊기지 않은) 칸만으로 잰다
+        if (age > maxage) maxage = age;           // 나이는 판정에 사용한(갱신 중인) 칸만으로 계산
         if (p.p->busy.load(std::memory_order_acquire)) { idle = false; }
       }
     }
@@ -506,8 +506,8 @@ namespace gt {
       if (!me) fprintf(stderr, "[libbless][gt][경고] 공유 칸을 못 만들었다: %s\n", path.c_str());
     }
     if (src == SRC_CUPTI && !cupti_init()) {
-      // CUPTI 를 못 켜면(다른 CUPTI 구독자 — 프로파일러 등, 또는 libcupti 없음) 청구가 0 이 되어 게이트가 열린다.
-      // 그래서 원본 벽시계 청구로 되돌린다. 조용히 하지 않는다: 경고 한 줄 + 통계 줄의 charge=wall · cupti_fallback=1.
+      // CUPTI 를 켜지 못하면(다른 CUPTI 구독자 존재 또는 libcupti 없음) 청구가 0 이 되어 게이트가 열리므로
+      //   기본 벽시계 청구로 전환함. 경고 한 줄과 통계(charge=wall · cupti_fallback=1)를 남김
       fprintf(stderr, "[libbless][gt][경고] CUPTI 를 못 켰다 — 벽시계 청구(원본 방식)로 되돌린다\n");
       errors.fetch_add(1);
       cupti_fallback = 1;
@@ -531,7 +531,7 @@ namespace gt {
     return it->second;
   }
 
-  // 발사 앞: mu 를 잡고(발사 · 끝 기록까지 한 덩어리) 구간을 연다/끊는다
+  // 발사 전: mu 를 잡고(발사 · 끝 기록까지 한 단위) 구간을 열거나 나눔
   static void pre_launch(CUstream st, int mode) {
     if (src == SRC_CUPTI) {                       // 청구는 CUPTI 가 한다. 여기서는 모드 표시와 바쁨 표시만
       ext_set(mode);
@@ -573,7 +573,7 @@ namespace gt {
     mu.unlock();
   }
 
-  // 동기화 앞: 아직 바쁜 열린 구간은 끝 이벤트를 지금 다시 기록해 후킹 안 된 꼬리 커널까지 덮는다
+  // 동기화 전: 실행 중인 열린 구간은 끝 이벤트를 다시 기록해 후킹되지 않은 후속 커널까지 포함함
   static void before_sync(CUstream st, bool all) {
     if (src == SRC_CUPTI) return;
     std::lock_guard<std::mutex> g(mu);
@@ -595,7 +595,7 @@ namespace gt {
     slot_update();
   }
 
-  // 복사: 앞 구간을 끊고 복사만 따로 잰다(청구 안 함)
+  // 복사: 앞 구간을 끊고 복사만 별도로 측정 (청구하지 않음)
   static void pre_copy(CUstream st, CUevent* cs, CUevent* ce) {
     mu.lock();
     StreamState& ss = st_locked(st);
@@ -623,7 +623,7 @@ namespace gt {
     }
     size_t np = 0;
     { std::lock_guard<std::mutex> g(peers_mu); np = peers.size(); }
-    // feeder read_time_stats 정규식("total=… kernels=…")과 겹치지 않게 다른 이름을 쓴다
+    // feeder read_time_stats 정규식("total=… kernels=…")과 겹치지 않도록 다른 이름 사용
     fprintf(f, "gt charge=%s wc_signal=%s charged_us=%lld extra_us=%lld gpu_us=%lld wall_cmp_us=%lld copy_us=%lld "
                "overlap_us=%lld credit_us=%lld gate_wait_us=%lld gate_blocks=%lld wc_rides=%lld gt_kernels=%lld "
                "intervals=%lld events=%lld streams=%d pending=%zu peers=%zu peer_age_med_us=%lld peer_age_max_us=%lld "

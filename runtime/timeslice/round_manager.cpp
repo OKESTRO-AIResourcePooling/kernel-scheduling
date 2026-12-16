@@ -1,5 +1,5 @@
 // round_manager.cpp
-// 라운드 생애주기 관리 (DD-03)
+// 라운드 생애주기 관리
 // 모든 active 테넌트가 WAITING → 마지막 테넌트가 새 라운드 트리거
 // 중앙 스케줄러의 policy.version 변경도 이 시점에 반영
 

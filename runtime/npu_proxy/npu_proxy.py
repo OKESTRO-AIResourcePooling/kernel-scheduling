@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""npu-proxy — NPU 의 libbless. PE 의 유일 runner 를 소유하고
-테넌트 요청을 IPC(UDS)로 받아 대행 실행, run() 호출 비율을 게이트로 배분한다.
+"""npu-proxy — NPU 요청 게이트 (GPU 쪽 libbless 에 대응)
+
+  - PE 의 유일한 실행기(runner)를 소유함
+  - 테넌트 요청을 IPC(UDS)로 받아 대신 실행하고, run() 호출 비율을 게이트로 배분함
 
 구조 대응 (GPU ↔ NPU):
   libbless(주입)      ↔ npu-proxy(독립 프로세스, PE 소유)
@@ -15,11 +17,11 @@
 
 제어 평면 (테넌트별 UDS DGRAM, libbless 계열 — feeder 계약):
   time_mode <0|1> / time_credit <us|-1> / time_add <us>
-  time_stats → <log-dir>/<tenant>.log 에 "... total=<us> kernels=<n>" 발화
+  time_stats → <log-dir>/<tenant>.log 에 "... total=<us> kernels=<n>" 출력
 관리 소켓 (<admin-sock>, DGRAM):
   register <t> / unregister <t> / npu_stats (→ <log-dir>/proxy.log 에 JSON)
 
-스케줄링 = gate_core.GateCore (확원본: deficit 선택·strict·실측 차감).
+스케줄링 = gate_core.GateCore (계약비 최소 선택 · strict · 실행 시간 차감).
 """
 import argparse
 import json
@@ -166,8 +168,8 @@ class Proxy:
             pass
 
     def _conn_loop(self, conn):
-        # 핸드셰이크는 바이트 단위로 개행까지만 읽는다 — makefile readline 은
-        # 선독 버퍼가 첫 프레임을 삼켜 프레이밍이 깨진다 (간헐 0건 처리의 근인)
+        # 핸드셰이크는 바이트 단위로 개행까지만 읽음
+        #   (makefile readline 은 버퍼가 첫 프레임을 미리 읽어 프레이밍이 깨짐)
         line = b""
         while not line.endswith(b"\n"):
             c = conn.recv(1)
@@ -194,7 +196,7 @@ class Proxy:
         while True:
             try:
                 r = self.core.step()
-            except Exception as e:          # runner 오류 — 스케줄러는 죽지 않는다
+            except Exception as e:          # runner 오류 — 스케줄러는 계속 동작
                 self._plog({"event": "run_error", "err": f"{type(e).__name__}: {e}"})
                 continue
             if r is None:

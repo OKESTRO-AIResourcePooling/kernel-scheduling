@@ -1,5 +1,5 @@
 // virtual_sm.cpp
-// Virtual SM 오버커밋 감지 및 모드 전환 (DD-03)
+// Virtual SM 오버커밋 감지 및 모드 전환
 //
 // 동작:
 //   controller가 각 테넌트의 virtual_sm을 alloc[i].virtual_sm에 기록

@@ -1,5 +1,5 @@
 // time_slice.cpp
-// 자율 시간 슬라이스 관리 (DD-03)
+// 자율 시간 슬라이스 관리
 // 각 테넌트가 shm의 time_remain_us를 killer EXIT 시 자율 차감
 // 중앙 스케줄러는 policy(weights, round_duration)만 write
 
