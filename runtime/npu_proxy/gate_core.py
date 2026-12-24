@@ -35,7 +35,7 @@ LEGACY_REPAY = os.environ.get("GATE_LEGACY_REPAY", "0") == "1"
 class Tenant:
     __slots__ = ("name", "queue", "armed", "credit_us", "granted_us",
                  "charged_us", "charged_extra_us", "done_n", "done_extra_n",
-                 "unlimited", "last_run_t")
+                 "unlimited", "last_run_t", "running")
 
     def __init__(self, name):
         self.name = name
@@ -55,6 +55,8 @@ class Tenant:
         # 동률 처리 — 계약비가 같으면 최근에 덜 실행한 테넌트를 먼저 선택함
         #   (없으면 min() 이 항상 먼저 등록된 테넌트를 골라, 같은 몫끼리 한쪽으로 기울어짐)
         self.last_run_t = 0.0
+        # 실행 중인 요청 수 — pick() 으로 꺼낸 뒤 아직 finish() 하지 않은 요청
+        self.running = 0
 
 
 class GateCore:
@@ -160,16 +162,21 @@ class GateCore:
         #   - 양쪽이 모두 활성이면 계약 실행이 계약비를 계속 갱신하므로 교대 실행이 유지됨
         return min(ready, key=self._key), True
 
-    def step(self):
-        """자격 있는 요청 1건 실행. 반환: (tenant_name, req, elapsed_us) or None."""
+    def pick(self):
+        """실행 가능한 요청 1건을 꺼냄(실행은 호출자가 담당). 반환: 핸들 or None.
+        처리기가 다른 프로세스 · 파드에 있는 경우, 실행은 게이트 밖에서 하고 소요 시간만 finish() 로 돌려줌."""
         with self._lock:
             t, extra = self._eligible()
             if t is None:
                 return None
             req = t.queue.popleft()
-        s = self._clock()
-        self._run(req)
-        dt_us = (self._clock() - s) * 1e6
+            t.running += 1
+            return (t, req, extra)
+
+    def finish(self, handle, dt_us, ok=True):
+        """pick() 으로 꺼낸 요청의 실행 완료 처리 — 소요 시간 dt_us 를 회계에 반영함.
+        ok=False(실행 실패)이면 소요 시간은 청구하고 완료 건수에는 넣지 않음."""
+        t, req, extra = handle
         with self._lock:
             if extra and not LEGACY_REPAY:
                 # 편승 실행 — 계약 회계에 넣지 않고 크레딧도 차감하지 않음
@@ -179,10 +186,28 @@ class GateCore:
             else:
                 t.charged_us += dt_us
                 if t.armed and not t.unlimited:
-                    t.credit_us -= dt_us      # 실행 시간 차감 (음수 허용 — 다음 주입으로 상쇄)
-            t.done_n += 1
+                    t.credit_us -= dt_us      # 실측시간 차감 (음수 허용 — 다음 add 로 상쇄)
+            if ok:
+                t.done_n += 1
+            elif extra and not LEGACY_REPAY:
+                t.done_extra_n -= 1       # 실패한 요청은 편승 건수에서 제외
+            t.running = max(0, t.running - 1)
             t.last_run_t = self._clock()
         return (t.name, req, dt_us)
+
+    def step(self):
+        """자격 있는 요청 1건 실행. 반환: (tenant_name, req, elapsed_us) or None."""
+        h = self.pick()
+        if h is None:
+            return None
+        s = self._clock()
+        try:
+            self._run(h[1])
+        except BaseException:
+            # 예외로 끝나도 회계를 마감함 — 소요 시간만큼 청구
+            self.finish(h, (self._clock() - s) * 1e6, ok=False)
+            raise
+        return self.finish(h, (self._clock() - s) * 1e6)
 
     # ---- 상태 ----
     def stats(self):
@@ -194,5 +219,5 @@ class GateCore:
                         "charged_us": round(t.charged_us),
                         "charged_extra_us": round(t.charged_extra_us),
                         "done": t.done_n, "done_extra": t.done_extra_n,
-                        "queue": len(t.queue)}
+                        "queue": len(t.queue), "running": t.running}
                     for n, t in self._tenants.items()}
