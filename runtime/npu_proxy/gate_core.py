@@ -50,11 +50,20 @@ def _policy():
 
 POLICY = _policy()
 
+# 복귀 대기(wfq) — 응답을 받은 클라이언트가 다음 요청을 보내기까지 수 ms 의 공백이 있음. 이때 몫이 부족한
+#   테넌트의 대기열이 비어 있으면 상대 요청이 먼저 실행되어 요청 하나(수백 ms)만큼 지분이 어긋남.
+#   몫이 부족한 테넌트가 방금 응답을 받았고 그동안 곧바로 복귀해 왔다면 처리기가 잠시 대기함.
+#   디스크 스케줄러 CFQ 의 slice_idle 과 같은 방식이며, 요청 간격이 긴 테넌트는 기다리지 않음
+#   대기 상한 = 해당 테넌트 요청 실행 시간 × HOLD_FRAC. 상한 안에 복귀하지 않으면 간격 추정이 커져
+#   다음부터는 대기하지 않음. 0 = 대기하지 않음
+HOLD_FRAC = float(os.environ.get("GATE_HOLD_FRAC", "0.05"))
+
 
 class Tenant:
     __slots__ = ("name", "queue", "armed", "credit_us", "granted_us",
                  "charged_us", "charged_extra_us", "done_n", "done_extra_n",
-                 "unlimited", "last_run_t", "weight", "vfinish", "est_us", "running")
+                 "unlimited", "last_run_t", "weight", "vfinish", "est_us", "running",
+                 "returns", "gap_s")
 
     def __init__(self, name):
         self.name = name
@@ -80,6 +89,9 @@ class Tenant:
         self.vfinish = 0.0
         self.est_us = 0.0
         self.running = 0
+        # 응답을 돌려준 시각(다음 요청이 아직 없는 것) · 응답 → 다음 요청 간격 추정(초, 지수 이동 평균)
+        self.returns = deque(maxlen=256)
+        self.gap_s = 0.0
 
 
 class GateCore:
@@ -87,7 +99,7 @@ class GateCore:
 
     run_fn(req) -> None 은 실행만 담당하고, 시간 측정 · 차감은 GateCore.step() 이 함."""
 
-    def __init__(self, run_fn, clock=time.monotonic, work_conserving=True, policy=None):
+    def __init__(self, run_fn, clock=time.monotonic, work_conserving=True, policy=None, hold_frac=None):
         self._run = run_fn
         self._clock = clock
         self._lock = threading.Lock()
@@ -95,6 +107,8 @@ class GateCore:
         self.policy = policy or POLICY
         if self.policy not in ("deficit", "wfq"):
             raise ValueError(f"policy={self.policy!r} — deficit|wfq 만 지원")
+        self.hold_frac = HOLD_FRAC if hold_frac is None else hold_frac
+        self.held_n = 0               # 대기한 횟수(관측용)
         self._vtime = 0.0             # wfq 전역 가상 시각(가장 최근에 시작한 요청의 가상 시작 시각)
         # work_conserving: 크레딧 소진해도 일 있으면 후순위로 서비스(idle 안 함).
         #   False = 기존 strict(non-work-conserving, 크레딧 소진 시 유휴 — 회귀/대조용).
@@ -160,7 +174,10 @@ class GateCore:
     # ---- 제출 ----
     def submit(self, name, req):
         with self._lock:
-            self._tenants[name].queue.append(req)
+            t = self._tenants[name]
+            if t.returns:
+                t.gap_s = (3 * t.gap_s + (self._clock() - t.returns.popleft())) / 4
+            t.queue.append(req)
 
     @staticmethod
     def _key(t):
@@ -178,6 +195,20 @@ class GateCore:
         ws = [x.weight for x in self._tenants.values() if x.weight > 0]
         return (sum(ws) / len(ws)) if ws else 1.0
 
+    def _should_hold(self, vs):
+        """몫이 더 부족한(가상 시작이 vs 보다 이른) 테넌트가 곧 복귀할 것으로 예상되는지 확인. _lock 안에서 호출함."""
+        now, hold = self._clock(), False
+        for x in self._tenants.values():
+            if x.queue or not x.returns or x.est_us <= 0:
+                continue
+            w = self.hold_frac * x.est_us / 1e6
+            while x.returns and now - x.returns[0] > w:      # 상한 안에 복귀하지 않음 — 추정값을 올림
+                x.returns.popleft()
+                x.gap_s = (3 * x.gap_s + 2 * w) / 4
+            if x.returns and x.gap_s <= w and max(self._vtime, x.vfinish) < vs:
+                hold = True
+        return hold
+
     def _eligible(self):
         ready = [t for t in self._tenants.values() if t.queue]
         if not ready:
@@ -190,6 +221,9 @@ class GateCore:
                 if not ready:
                     return None, False
             t = min(ready, key=lambda x: (max(self._vtime, x.vfinish), x.last_run_t))
+            if self.hold_frac > 0 and self._should_hold(max(self._vtime, t.vfinish)):
+                self.held_n += 1
+                return None, False
             extra = bool(t.armed and (not t.unlimited) and t.credit_us <= 0)
             return t, extra
         cand = [t for t in ready
@@ -256,6 +290,8 @@ class GateCore:
                 t.done_extra_n -= 1       # 실패한 요청은 편승 건수에서 제외
             t.running = max(0, t.running - 1)
             t.last_run_t = self._clock()
+            if self.policy == "wfq":
+                t.returns.append(t.last_run_t)
         return (t.name, req, dt_us)
 
     def step(self):
@@ -283,5 +319,6 @@ class GateCore:
                         "charged_extra_us": round(t.charged_extra_us),
                         "done": t.done_n, "done_extra": t.done_extra_n,
                         "queue": len(t.queue), "running": t.running,
-                        "weight": round(t.weight), "est_us": round(t.est_us)}
+                        "weight": round(t.weight), "est_us": round(t.est_us),
+                        "gap_ms": round(t.gap_s * 1000, 2)}
                     for n, t in self._tenants.items()}
