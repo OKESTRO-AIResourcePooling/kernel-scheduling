@@ -31,11 +31,30 @@ CREDIT_CAP_US = float(os.environ.get("GATE_CREDIT_CAP_US", "100000"))   # 잔고
 # 되갚음(이전 회계 방식) 비교용 스위치 — 1 이면 이전 회계를 그대로 사용함
 LEGACY_REPAY = os.environ.get("GATE_LEGACY_REPAY", "0") == "1"
 
+# 선택 순서 정책
+#   deficit = 크레딧이 남은 테넌트 중 계약비(charged/granted)가 가장 작은 쪽을 선택함.
+#             모두 소진되면 같은 기준으로 편승 실행함(work-conserving)
+#   wfq     = 가중 공정 큐잉(시작 시각 기준 — SFQ). 테넌트마다 가상 종료 시각을 두고, 대기 중인 테넌트 가운데
+#             가상 시작 시각이 가장 이른 쪽을 선택함. 가중치 = feeder 가 틱마다 주입하는 예산(time_add 값)
+#   deficit 은 분모가 상한(CREDIT_CAP)에 잘린 granted 이므로 큰 몫일수록 실제 지분이 계약보다 낮아질 수 있음.
+#     wfq 는 분모를 주입 비율로 두어 상한 · 예산 크기 · 요청 길이와 무관하게 비례를 유지함
+#   유휴 후 복귀한 테넌트의 독점은 가상 시작 시각을 전역 가상 시각 아래로 내리지 않는 방식으로 방지함
+#   wfq 에서 크레딧은 순서가 아니라 회계에만 사용함 — 크레딧이 남은 상태의 실행은 계약분(charged_us),
+#     소진 후 실행은 편승분(charged_extra_us). work_conserving=False 이면 크레딧이 있을 때만 실행함
+def _policy():
+    v = os.environ.get("GATE_POLICY", "deficit")
+    if v not in ("deficit", "wfq"):
+        raise ValueError(f"GATE_POLICY={v!r} — deficit|wfq 만 지원")
+    return v
+
+
+POLICY = _policy()
+
 
 class Tenant:
     __slots__ = ("name", "queue", "armed", "credit_us", "granted_us",
                  "charged_us", "charged_extra_us", "done_n", "done_extra_n",
-                 "unlimited", "last_run_t", "running")
+                 "unlimited", "last_run_t", "weight", "vfinish", "est_us", "running")
 
     def __init__(self, name):
         self.name = name
@@ -55,7 +74,11 @@ class Tenant:
         # 동률 처리 — 계약비가 같으면 최근에 덜 실행한 테넌트를 먼저 선택함
         #   (없으면 min() 이 항상 먼저 등록된 테넌트를 골라, 같은 몫끼리 한쪽으로 기울어짐)
         self.last_run_t = 0.0
-        # 실행 중인 요청 수 — pick() 으로 꺼낸 뒤 아직 finish() 하지 않은 요청
+        # wfq 용: weight = 최근 time_add 값(틱당 예산), vfinish = 가상 종료 시각,
+        #   est_us = 요청 1건의 실행 시간 추정(지수 이동 평균), running = 실행 중인 요청 수
+        self.weight = 0.0
+        self.vfinish = 0.0
+        self.est_us = 0.0
         self.running = 0
 
 
@@ -64,13 +87,17 @@ class GateCore:
 
     run_fn(req) -> None 은 실행만 담당하고, 시간 측정 · 차감은 GateCore.step() 이 함."""
 
-    def __init__(self, run_fn, clock=time.monotonic, work_conserving=True):
+    def __init__(self, run_fn, clock=time.monotonic, work_conserving=True, policy=None):
         self._run = run_fn
         self._clock = clock
         self._lock = threading.Lock()
         self._tenants = {}
-        # work_conserving: 크레딧을 소진해도 대기 요청이 있으면 후순위로 실행함 (유휴 없음)
-        #   False = strict — 크레딧 소진 시 유휴 (비교용)
+        self.policy = policy or POLICY
+        if self.policy not in ("deficit", "wfq"):
+            raise ValueError(f"policy={self.policy!r} — deficit|wfq 만 지원")
+        self._vtime = 0.0             # wfq 전역 가상 시각(가장 최근에 시작한 요청의 가상 시작 시각)
+        # work_conserving: 크레딧 소진해도 일 있으면 후순위로 서비스(idle 안 함).
+        #   False = 기존 strict(non-work-conserving, 크레딧 소진 시 유휴 — 회귀/대조용).
         self.work_conserving = work_conserving
 
     # ---- 테넌트 관리 ----
@@ -115,6 +142,8 @@ class GateCore:
                 # 상한에 걸려 버려진 주입은 분모(granted)에 넣지 않음
                 #   (분모만 계속 쌓이면 쉬던 테넌트의 계약비가 0 으로 내려가 복귀 시 독식함)
                 before = t.credit_us
+                if v > 0:
+                    t.weight = v           # 주입 비율(상한 적용 전 값) — wfq 가중치
                 t.credit_us = min(t.credit_us + v, CREDIT_CAP_US)
                 if LEGACY_REPAY:
                     t.granted_us += v          # 비교용 이전 방식
@@ -141,10 +170,28 @@ class GateCore:
         return (t.charged_us / max(t.granted_us, 1.0), t.last_run_t)
 
     # ---- 선택 + 실행 (스케줄러 루프가 반복 호출) ----
+    def _w(self, t):
+        """wfq 가중치. 아직 예산이 주입되지 않은 테넌트(미무장 · 신규 등록)는 다른 테넌트들의 평균으로 둠
+        (0 이면 계속 밀리고, 임의의 큰 값이면 독점함)."""
+        if t.weight > 0:
+            return t.weight
+        ws = [x.weight for x in self._tenants.values() if x.weight > 0]
+        return (sum(ws) / len(ws)) if ws else 1.0
+
     def _eligible(self):
         ready = [t for t in self._tenants.values() if t.queue]
         if not ready:
             return None, False
+        if self.policy == "wfq":
+            if not self.work_conserving:
+                # strict: 크레딧이 남은(또는 게이트 없는) 테넌트만
+                ready = [t for t in ready
+                         if t.unlimited or (not t.armed) or t.credit_us > 0]
+                if not ready:
+                    return None, False
+            t = min(ready, key=lambda x: (max(self._vtime, x.vfinish), x.last_run_t))
+            extra = bool(t.armed and (not t.unlimited) and t.credit_us <= 0)
+            return t, extra
         cand = [t for t in ready
                 if t.unlimited or (not t.armed) or t.credit_us > 0]
         if cand:
@@ -170,14 +217,30 @@ class GateCore:
             if t is None:
                 return None
             req = t.queue.popleft()
+            est = 0.0
+            if self.policy == "wfq":
+                start = max(self._vtime, t.vfinish)
+                self._vtime = start
+                # 실행 시간은 완료 후에 확정되므로 추정값을 먼저 반영하고(실행 중인 요청도 다음 선택에 반영됨)
+                #   완료 시 실제 값으로 보정함
+                est = t.est_us if t.est_us > 0 else self._est_default()
+                t.vfinish = start + est / self._w(t)
             t.running += 1
-            return (t, req, extra)
+            return (t, req, extra, est)
+
+    def _est_default(self):
+        es = [x.est_us for x in self._tenants.values() if x.est_us > 0]
+        return (sum(es) / len(es)) if es else 0.0
 
     def finish(self, handle, dt_us, ok=True):
         """pick() 으로 꺼낸 요청의 실행 완료 처리 — 소요 시간 dt_us 를 회계에 반영함.
         ok=False(실행 실패)이면 소요 시간은 청구하고 완료 건수에는 넣지 않음."""
-        t, req, extra = handle
+        t, req, extra, est = handle
         with self._lock:
+            if self.policy == "wfq":
+                t.vfinish += (dt_us - est) / self._w(t)
+                # 지수 이동 평균(새 값의 비중 1/4)
+                t.est_us = dt_us if t.est_us <= 0 else (t.est_us * 3 + dt_us) / 4
             if extra and not LEGACY_REPAY:
                 # 편승 실행 — 계약 회계에 넣지 않고 크레딧도 차감하지 않음
                 #   (차감하면 잔고가 음수로 묶여 이후 실행이 모두 편승이 되고 계약분이 자라지 못함)
@@ -219,5 +282,6 @@ class GateCore:
                         "charged_us": round(t.charged_us),
                         "charged_extra_us": round(t.charged_extra_us),
                         "done": t.done_n, "done_extra": t.done_extra_n,
-                        "queue": len(t.queue), "running": t.running}
+                        "queue": len(t.queue), "running": t.running,
+                        "weight": round(t.weight), "est_us": round(t.est_us)}
                     for n, t in self._tenants.items()}
